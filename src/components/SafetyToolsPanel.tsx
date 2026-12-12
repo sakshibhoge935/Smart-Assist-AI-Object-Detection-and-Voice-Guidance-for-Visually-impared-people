@@ -1,21 +1,28 @@
 import React, { useState } from 'react';
 import {
   AlertOctagon,
+  BatteryCharging,
   Bell,
   CheckCircle2,
   Circle,
+  Clock,
   Copy,
+  Flashlight,
   MessageSquare,
   Phone,
   Pill,
   Plus,
+  Search,
   ShieldAlert,
+  Sparkles,
+  Sun,
   Trash2,
   UserPlus,
   Volume2,
 } from 'lucide-react';
 import type {
   EmergencyContactItem,
+  LightLevelReading,
   ReminderItem,
   StoredMedicineScanRow,
 } from '../types/smartAssist.ts';
@@ -42,6 +49,14 @@ interface SafetyToolsPanelProps {
   onToggleReminder: (reminderId: number, completed: boolean) => Promise<void>;
   onDeleteReminder: (reminderId: number) => Promise<void>;
   onSpeakText: (text: string) => void;
+  lightReading: LightLevelReading | null;
+  screenTorchOn: boolean;
+  onTellTime: () => void;
+  onCheckBattery: () => void;
+  onCheckLighting: () => void;
+  onToggleScreenTorch: () => void;
+  onDailyBriefing: () => void;
+  onQuickFindObject: (target: string) => void;
 }
 
 export function SafetyToolsPanel({
@@ -61,6 +76,14 @@ export function SafetyToolsPanel({
   onToggleReminder,
   onDeleteReminder,
   onSpeakText,
+  lightReading,
+  screenTorchOn,
+  onTellTime,
+  onCheckBattery,
+  onCheckLighting,
+  onToggleScreenTorch,
+  onDailyBriefing,
+  onQuickFindObject,
 }: SafetyToolsPanelProps) {
   const [contactName, setContactName] = useState('');
   const [contactRel, setContactRel] = useState('Family');
@@ -505,6 +528,91 @@ export function SafetyToolsPanel({
           )}
         </section>
       </div>
+
+      {/* Quick Daily Assist Utilities (Zero-Latency On-Device Voice Helpers) */}
+      <section
+        aria-label="Quick daily assistive utilities"
+        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Quick Daily Assist Utilities
+            </h2>
+          </div>
+          {lightReading && (
+            <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+              Last light check: {lightReading.label} ({lightReading.percentage}%)
+            </span>
+          )}
+        </div>
+
+        <p className="text-xs text-slate-600 dark:text-slate-400">
+          Instant offline voice utilities for daily independence. Tap any button or ask by voice from any screen.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          <button
+            type="button"
+            onClick={onDailyBriefing}
+            className="inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border border-blue-500/40 bg-blue-500/10 px-4 py-2.5 text-sm font-semibold text-blue-800 dark:text-blue-200 hover:bg-blue-500/20 transition-colors cursor-pointer"
+          >
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Speak Daily Briefing</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onTellTime}
+            className="inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <Clock className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+            <span>Announce Time &amp; Date</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onCheckBattery}
+            className="inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <BatteryCharging className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+            <span>Check Battery Level</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onCheckLighting}
+            className="inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2.5 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <Sun className="h-4 w-4 text-amber-500 shrink-0" aria-hidden="true" />
+            <span>Check Room Lighting</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleScreenTorch}
+            aria-pressed={screenTorchOn}
+            className={`inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border px-4 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+              screenTorchOn
+                ? 'border-amber-500 bg-amber-500/20 text-amber-900 dark:text-amber-200'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Flashlight className="h-4 w-4 text-amber-500 shrink-0" aria-hidden="true" />
+            <span>{screenTorchOn ? 'Turn Off Screen Torch' : 'Turn On Screen Torch'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onQuickFindObject('Bottle')}
+            className="inline-flex min-h-[48px] items-center justify-start gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-500/20 transition-colors cursor-pointer"
+          >
+            <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Launch Object Finder</span>
+          </button>
+        </div>
+      </section>
     </div>
   );
 }

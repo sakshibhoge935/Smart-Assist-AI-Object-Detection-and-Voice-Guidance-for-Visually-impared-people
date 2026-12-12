@@ -13,6 +13,10 @@ export type AlertSource =
   | 'ocr'
   | 'medicine'
   | 'currency'
+  | 'document'
+  | 'qa'
+  | 'finder'
+  | 'utility'
   | 'sos'
   | 'reminder'
   | 'navigation'
@@ -21,6 +25,18 @@ export type AlertSource =
 export type ProcessingMode = 'hybrid' | 'edge_only';
 
 export type DetectionSource = 'edge' | 'cloud' | 'fused';
+
+export type ActiveFeatureMode =
+  | 'live_detection'
+  | 'find_object'
+  | 'precision_scan'
+  | 'describe_scene'
+  | 'read_sign'
+  | 'read_document'
+  | 'medicine'
+  | 'currency'
+  | 'visual_qa'
+  | 'navigation';
 
 export type HapticPatternId =
   | 'single_short'
@@ -56,6 +72,12 @@ export interface HapticPreferences {
   };
 }
 
+export type VoiceEngineMode = 'auto' | 'ai_natural' | 'browser';
+
+export type AiVoicePersona = 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+
+export type VoiceInputMode = 'auto' | 'browser' | 'ai_mic';
+
 export type SupportedLanguage =
   | 'en-IN'
   | 'hi-IN'
@@ -65,8 +87,13 @@ export type SupportedLanguage =
   | 'kn-IN'
   | 'gu-IN'
   | 'bn-IN'
+  | 'ml-IN'
+  | 'pa-IN'
+  | 'ur-IN'
   | 'es-ES'
-  | 'fr-FR';
+  | 'fr-FR'
+  | 'de-DE'
+  | 'ar-SA';
 
 export interface CloudDetectedObject {
   objectName: string;
@@ -182,6 +209,85 @@ export interface CurrencyRecognitionResult {
   timestamp: string;
 }
 
+export interface DocumentReadResult {
+  detected: boolean;
+  documentType:
+    | 'document'
+    | 'menu'
+    | 'food_product'
+    | 'receipt'
+    | 'label'
+    | 'unknown';
+  title: string;
+  extractedText: string;
+  expiryOrDate: string | null;
+  allergensOrWarnings: string | null;
+  keyPoints: string[];
+  spokenSummary: string;
+  timestamp: string;
+}
+
+export interface VisualQaResult {
+  question: string;
+  answer: string;
+  confidence: 'high' | 'medium' | 'low';
+  safetyNote: string | null;
+  timestamp: string;
+}
+
+export type LightLevelCategory = 'dark' | 'dim' | 'normal' | 'bright';
+
+export interface LightLevelReading {
+  percentage: number; // 0 to 100
+  category: LightLevelCategory;
+  label: string;
+  guidance: string;
+  measuredAt: number;
+}
+
+export type HorizontalGuidance = 'far_left' | 'left' | 'center' | 'right' | 'far_right';
+export type VerticalGuidance = 'top' | 'middle' | 'bottom';
+
+export interface FindObjectApiResult {
+  found: boolean;
+  targetQuery: string;
+  matchedLabel: string;
+  confidence: number;
+  box2d: [number, number, number, number] | null; // [ymin, xmin, ymax, xmax] 0-1000
+  horizontalZone: HorizontalGuidance;
+  verticalZone: VerticalGuidance;
+  proximity: ProximityBand;
+  approxMeters: number | null;
+  landmarkHint: string | null;
+  guidanceSpeech: string;
+  timestamp: string;
+}
+
+export interface FinderRadarLock {
+  targetQuery: string;
+  matchedLabel: string;
+  source: 'edge' | 'ai_finder';
+  confidence: number;
+  /** Normalized horizontal center -1 (far left) to +1 (far right) */
+  panX: number;
+  /** Normalized vertical center -1 (top) to +1 (bottom) */
+  panY: number;
+  /** 0 to 1 closeness score derived from box area / proximity */
+  closeness: number;
+  isCentered: boolean;
+  horizontalInstruction: string;
+  verticalInstruction: string | null;
+  proximity: ProximityBand;
+  approxMeters: number | null;
+  landmarkHint: string | null;
+  guidanceSpeech: string;
+  /** Pixel-space bbox [x, y, w, h] if locked from AI or edge */
+  bboxPixels: [number, number, number, number] | null;
+  /** Normalized 0..1000 [ymin, xmin, ymax, xmax] for resolution-independent canvas drawing */
+  box2dNorm: [number, number, number, number] | null;
+  updatedAt: number;
+}
+
 export interface EmergencyContactItem {
   contactId: number;
   name: string;
@@ -226,6 +332,15 @@ export type VoiceIntentType =
   | 'check_left'
   | 'check_right'
   | 'read_sign'
+  | 'read_document'
+  | 'ask_vision'
+  | 'find_object'
+  | 'stop_find_object'
+  | 'check_lighting'
+  | 'toggle_screen_torch'
+  | 'tell_time'
+  | 'check_battery'
+  | 'daily_briefing'
   | 'identify_medicine'
   | 'identify_currency'
   | 'identify_person'
@@ -239,6 +354,8 @@ export type VoiceIntentType =
   | 'previous_step'
   | 'repeat_step'
   | 'where_am_i'
+  | 'announce_nearby_pois'
+  | 'toggle_landmark_alerts'
   | 'trigger_sos'
   | 'add_reminder'
   | 'list_reminders'
@@ -261,6 +378,8 @@ export interface VoiceCommandResult {
   spokenResponse: string;
   destination?: string;
   searchQuery?: string;
+  targetObject?: string;
+  visualQuestion?: string;
   tab?: 'vision' | 'navigation' | 'safety' | 'history' | 'settings';
   processingMode?: ProcessingMode;
   language?: SupportedLanguage;
@@ -283,8 +402,16 @@ export interface SmartAssistSettings {
   enableAutoScene: boolean;
   saveHistoryToDb: boolean;
   voiceEnabled: boolean;
+  voiceEngine: VoiceEngineMode;
+  aiVoicePersona: AiVoicePersona;
+  browserVoiceURI: string;
+  voiceInputMode: VoiceInputMode;
   speechRate: number;
+  speechPitch: number;
   speechVolume: number;
+  announceNearbyLandmarks: boolean;
+  announceNearbyTransit: boolean;
+  nearbyAnnouncementRadiusMeters: number;
 }
 
 export interface StoredDetectionRow {
@@ -339,4 +466,17 @@ export interface ActiveNavigationRoute {
   totalDurationText: string;
   steps: WalkingStep[];
   currentStepIndex: number;
+}
+
+export type NearbyPoiCategory = 'transit' | 'landmark';
+
+export interface NearbyNavigationPoi {
+  id: string;
+  name: string;
+  category: NearbyPoiCategory;
+  primaryTypeLabel: string;
+  location: { lat: number; lng: number };
+  distanceMeters: number;
+  relativeDirection: 'ahead' | 'left' | 'right' | 'nearby';
+  announced: boolean;
 }

@@ -294,6 +294,21 @@ export class HapticFeedbackEngine {
     }
   }
 
+  triggerFinderRadar(closeness: number, isCentered: boolean): void {
+    if (!this.enabled || !this.isSupported()) return;
+    try {
+      if (isCentered && closeness >= 0.55) {
+        navigator.vibrate([55, 50, 85]);
+      } else if (isCentered) {
+        navigator.vibrate([45, 55, 45]);
+      } else {
+        navigator.vibrate(35);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   triggerReminder(): void {
     if (!this.enabled || !this.isSupported()) return;
     try {

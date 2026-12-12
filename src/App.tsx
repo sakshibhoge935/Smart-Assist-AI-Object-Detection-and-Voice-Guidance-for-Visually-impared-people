@@ -4,9 +4,12 @@ import {
   AlertOctagon,
   AlertTriangle,
   Banknote,
+  BookOpenText,
   Eye,
   FileText,
+  Flashlight,
   Globe,
+  HelpCircle,
   LogIn,
   LogOut,
   Mic,
@@ -16,6 +19,7 @@ import {
   Radio,
   Send,
   Users,
+  X,
 } from 'lucide-react';
 import {
   detectBrowserLanguage,
@@ -28,7 +32,10 @@ import {
   translateProximity,
 } from './i18n/translations.ts';
 import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
-import { VoiceGuidanceEngine } from './assistance/voiceEngine.ts';
+import {
+  VoiceGuidanceEngine,
+  type BrowserVoiceInfo,
+} from './assistance/voiceEngine.ts';
 import { SpatialAudioEngine } from './assistance/spatialAudio.ts';
 import {
   DEFAULT_HAPTIC_PREFERENCES,
@@ -36,10 +43,18 @@ import {
 } from './assistance/hapticEngine.ts';
 import {
   createSpeechRecognitionController,
+  isAiMicRecordingSupported,
   isSpeechRecognitionSupported,
 } from './assistance/speechCommands.ts';
 import { detectObjectsInFrame, loadObjectDetector } from './vision/objectDetector.ts';
 import { MultiFrameObjectTracker } from './vision/tracker.ts';
+import {
+  buildFinderLockFromApi,
+  buildFinderLockFromEdge,
+  findBestMatchingDetection,
+  formatLightReadingSpeech,
+  measureAmbientLightFromCanvas,
+} from './vision/lightMeter.ts';
 import { WebcamStage } from './components/WebcamStage.tsx';
 import {
   NavigationPanel,
@@ -49,15 +64,20 @@ import { SafetyToolsPanel } from './components/SafetyToolsPanel.tsx';
 import { HistoryPanel } from './components/HistoryPanel.tsx';
 import { SettingsPanel } from './components/SettingsPanel.tsx';
 import type {
+  ActiveFeatureMode,
   ActiveNavigationRoute,
   AlertPriority,
   AlertSource,
   CloudDetectionResponse,
   CurrencyRecognitionResult,
+  DocumentReadResult,
   EmergencyContactItem,
+  FindObjectApiResult,
+  FinderRadarLock,
   HapticIntensity,
   HapticPatternId,
   HistoryPayload,
+  LightLevelReading,
   MedicineRecognitionResult,
   OcrResult,
   ReminderItem,
@@ -66,6 +86,7 @@ import type {
   StoredMedicineScanRow,
   SupportedLanguage,
   TrackedDetection,
+  VisualQaResult,
   VoiceAlertItem,
   VoiceCommandResult,
 } from './types/smartAssist.ts';
@@ -86,8 +107,16 @@ const DEFAULT_SETTINGS: SmartAssistSettings = {
   enableAutoScene: false,
   saveHistoryToDb: true,
   voiceEnabled: true,
+  voiceEngine: 'auto',
+  aiVoicePersona: 'Kore',
+  browserVoiceURI: '',
+  voiceInputMode: 'auto',
   speechRate: 1.05,
+  speechPitch: 1.0,
   speechVolume: 1.0,
+  announceNearbyLandmarks: true,
+  announceNearbyTransit: true,
+  nearbyAnnouncementRadiusMeters: 120,
 };
 
 const SETTINGS_STORAGE_KEY = 'smart_assist_settings_v3';
@@ -195,15 +224,29 @@ export default function App() {
   const [detections, setDetections] = useState<TrackedDetection[]>([]);
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
 
-  // --- Scene Understanding, OCR, Medicine & Currency State ---
+  // --- Scene Understanding, OCR, Document/Product Reader, Visual Q&A, Medicine & Currency State ---
   const [sceneResult, setSceneResult] = useState<SceneAnalysisResult | null>(null);
   const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
+  const [documentResult, setDocumentResult] = useState<DocumentReadResult | null>(null);
+  const [visualQaResult, setVisualQaResult] = useState<VisualQaResult | null>(null);
+  const [visualQaInput, setVisualQaInput] = useState('');
   const [medicineResult, setMedicineResult] = useState<MedicineRecognitionResult | null>(null);
   const [currencyResult, setCurrencyResult] = useState<CurrencyRecognitionResult | null>(null);
   const [isDescribing, setIsDescribing] = useState(false);
   const [isReadingText, setIsReadingText] = useState(false);
+  const [isReadingDocument, setIsReadingDocument] = useState(false);
+  const [isAskingVision, setIsAskingVision] = useState(false);
   const [isScanningMedicine, setIsScanningMedicine] = useState(false);
   const [isScanningCurrency, setIsScanningCurrency] = useState(false);
+  const [lightReading, setLightReading] = useState<LightLevelReading | null>(null);
+  const [screenTorchOn, setScreenTorchOn] = useState(false);
+  const [findTargetObject, setFindTargetObject] = useState<string | null>(null);
+  const [finderLock, setFinderLock] = useState<FinderRadarLock | null>(null);
+  const [isDeepFinding, setIsDeepFinding] = useState(false);
+  const [finderStatusText, setFinderStatusText] = useState<string | null>(null);
+  const [finderSonarEnabled, setFinderSonarEnabled] = useState(true);
+  const [finderAutoScanEnabled, setFinderAutoScanEnabled] = useState(true);
+  const [activeFeature, setActiveFeature] = useState<ActiveFeatureMode>('live_detection');
   const [aiError, setAiError] = useState<string | null>(null);
 
   // --- Safety, Emergency SOS, Contacts, Reminders & Medicine Log ---
@@ -224,6 +267,8 @@ export default function App() {
   // --- Voice Guidance & Voice Commands State ---
   const [recentAlerts, setRecentAlerts] = useState<VoiceAlertItem[]>([]);
   const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [browserVoices, setBrowserVoices] = useState<BrowserVoiceInfo[]>([]);
   const [interimTranscript, setInterimTranscript] = useState('');
   const [commandInput, setCommandInput] = useState('');
   const [commandFeedback, setCommandFeedback] = useState<string | null>(null);
@@ -234,6 +279,7 @@ export default function App() {
   const [pendingNavRequest, setPendingNavRequest] = useState<NavigationRequest | null>(
     null,
   );
+  const [nearbyScanRequestId, setNearbyScanRequestId] = useState(0);
 
   // --- PostgreSQL History State ---
   const [history, setHistory] = useState<HistoryPayload>({
@@ -273,14 +319,50 @@ export default function App() {
   } | null>(null);
   const lastDbPersistAtRef = useRef<number>(0);
   const precisionInFlightRef = useRef<boolean>(false);
+  const findTargetRef = useRef<string | null>(null);
+  const finderLockRef = useRef<FinderRadarLock | null>(null);
+  const deepFindInFlightRef = useRef<boolean>(false);
+  const deepFindCooldownUntilRef = useRef<number>(0);
+  const lastFinderAlertAtRef = useRef<number>(0);
+  const wasFinderCenteredRef = useRef<boolean>(false);
+  const lastLightSampleAtRef = useRef<number>(0);
+  const lightReadingRef = useRef<LightLevelReading | null>(null);
+  const activeFeatureRef = useRef<ActiveFeatureMode>('live_detection');
+  const activeViewRef = useRef<AppView>('vision');
+  const featureAbortRef = useRef<AbortController | null>(null);
+  const featureSessionIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    activeFeatureRef.current = activeFeature;
+  }, [activeFeature]);
+
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  useEffect(() => {
+    findTargetRef.current = findTargetObject;
+  }, [findTargetObject]);
+
+  useEffect(() => {
+    finderLockRef.current = finderLock;
+  }, [finderLock]);
+
+  useEffect(() => {
+    lightReadingRef.current = lightReading;
+  }, [lightReading]);
 
   useEffect(() => {
     settingsRef.current = settings;
     voiceEngineRef.current.configure({
       enabled: settings.voiceEnabled,
       rate: settings.speechRate,
+      pitch: settings.speechPitch,
       volume: settings.speechVolume,
       language: settings.language,
+      voiceEngine: settings.voiceEngine,
+      aiVoicePersona: settings.aiVoicePersona,
+      browserVoiceURI: settings.browserVoiceURI,
     });
     spatialAudioRef.current.configure({
       enabled: settings.enableSpatialAudio && settings.voiceEnabled,
@@ -297,6 +379,7 @@ export default function App() {
       speechControllerRef.current.configure({
         language: settings.language,
         continuous: settings.continuousListening,
+        inputMode: settings.voiceInputMode,
       });
     }
     try {
@@ -305,6 +388,15 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [settings]);
+
+  // Keep available device/browser TTS voices synchronized as OS loads them
+  useEffect(() => {
+    const syncVoices = () => {
+      setBrowserVoices(voiceEngineRef.current.getAvailableBrowserVoices());
+    };
+    syncVoices();
+    return voiceEngineRef.current.subscribeVoicesChanged(syncVoices);
+  }, []);
 
   useEffect(() => {
     userRef.current = user;
@@ -406,12 +498,21 @@ export default function App() {
 
   const handleSelectLanguage = useCallback(
     (lang: SupportedLanguage) => {
-      setSettings((prev) => ({ ...prev, language: lang }));
-      voiceEngineRef.current.configure({ language: lang });
+      setSettings((prev) => ({
+        ...prev,
+        language: lang,
+        // Reset explicit browser voice so the newly chosen language picks its best matching voice
+        browserVoiceURI: '',
+      }));
+      voiceEngineRef.current.configure({
+        language: lang,
+        browserVoiceURI: '',
+      });
       if (speechControllerRef.current) {
         speechControllerRef.current.configure({
           language: lang,
           continuous: settingsRef.current.continuousListening,
+          inputMode: settingsRef.current.voiceInputMode,
         });
       }
       const opt = getLanguageOption(lang);
@@ -434,7 +535,7 @@ export default function App() {
             alertPriority: item.priority,
           }),
         }).catch((err) => {
-          console.error('Failed to persist voice alert:', err);
+          console.warn('Failed to persist voice alert:', err);
         });
       }
     });
@@ -482,7 +583,7 @@ export default function App() {
         if (Array.isArray(data.scans)) setMedicineScans(data.scans);
       }
     } catch (err) {
-      console.error('Safety data sync failed:', err);
+      console.warn('Safety data sync failed:', err);
     }
   }, []);
 
@@ -505,7 +606,7 @@ export default function App() {
             }
           }
         } catch (err) {
-          console.error('Profile sync failed:', err);
+          console.warn('Profile sync failed:', err);
         }
         void fetchHistory();
         void syncSafetyDataFromDb();
@@ -784,10 +885,78 @@ export default function App() {
       : null;
   }, []);
 
+  // --- Single Active Feature Coordinator (Strictly One Feature Active at a Time) ---
+  const activateExclusiveFeature = useCallback(
+    (
+      nextMode: ActiveFeatureMode,
+      options?: {
+        clearResults?: boolean;
+        keepVoice?: boolean;
+      },
+    ): { sessionId: number; signal: AbortSignal } => {
+      // Cancel any in-flight API scan from a previously active feature
+      if (featureAbortRef.current) {
+        featureAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      featureAbortRef.current = controller;
+      const sessionId = ++featureSessionIdRef.current;
+
+      // Reset all feature loading locks immediately
+      precisionInFlightRef.current = false;
+      deepFindInFlightRef.current = false;
+      setIsPrecisionScanning(false);
+      setIsDescribing(false);
+      setIsReadingText(false);
+      setIsReadingDocument(false);
+      setIsScanningMedicine(false);
+      setIsScanningCurrency(false);
+      setIsAskingVision(false);
+      setIsDeepFinding(false);
+      setAiError(null);
+
+      // Stop previous feature's narration so features never talk over each other
+      if (!options?.keepVoice) {
+        voiceEngineRef.current.stopAll();
+      }
+
+      // Stop Find My Object Radar whenever switching to any other feature
+      if (nextMode !== 'find_object' && findTargetRef.current) {
+        setFindTargetObject(null);
+        findTargetRef.current = null;
+        setFinderLock(null);
+        finderLockRef.current = null;
+        setFinderStatusText(null);
+        wasFinderCenteredRef.current = false;
+      }
+
+      // Clear previous AI result cards so only the currently active feature's output is shown
+      if (options?.clearResults) {
+        setSceneResult(null);
+        setOcrResult(null);
+        setDocumentResult(null);
+        setVisualQaResult(null);
+        setMedicineResult(null);
+        setCurrencyResult(null);
+      }
+
+      activeFeatureRef.current = nextMode;
+      setActiveFeature(nextMode);
+      return { sessionId, signal: controller.signal };
+    },
+    [],
+  );
+
+  const handleReturnToLiveDetection = useCallback(() => {
+    activateExclusiveFeature('live_detection', { clearResults: true });
+    setActiveView('vision');
+    speak('Returned to live object detection.', 4, 'command', true);
+  }, [activateExclusiveFeature, speak]);
+
   // --- Cloud Precision 2D Object Detection (Hybrid Edge + Cloud Fusion) ---
   const runCloudPrecisionScan = useCallback(
     async (announceSummary = false) => {
-      if (precisionInFlightRef.current || !isOnlineRef.current) return;
+      if (!isOnlineRef.current) return;
       const frame = captureCurrentFrame();
       if (!frame) {
         if (announceSummary) {
@@ -796,23 +965,29 @@ export default function App() {
         return;
       }
 
+      const { sessionId, signal } = activateExclusiveFeature('precision_scan', {
+        clearResults: true,
+      });
       precisionInFlightRef.current = true;
       setIsPrecisionScanning(true);
       try {
         const res = await fetch('/api/detect-objects', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal,
           body: JSON.stringify({
             imageBase64: frame.imageBase64,
             mimeType: frame.mimeType,
           }),
         });
+        if (sessionId !== featureSessionIdRef.current) return;
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({}))) as { error?: string };
           throw new Error(errBody.error || 'Precision object scan unavailable.');
         }
 
         const payload = (await res.json()) as CloudDetectionResponse;
+        if (sessionId !== featureSessionIdRef.current) return;
         const activeLang = settingsRef.current.language;
         const langT = getTranslations(activeLang);
         const { detections: fused, alertCandidates } =
@@ -846,21 +1021,26 @@ export default function App() {
           }
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (sessionId !== featureSessionIdRef.current) return;
         if (announceSummary) {
           const msg =
             err instanceof Error ? err.message : 'Unable to complete precision scan.';
           setAiError(msg);
         }
       } finally {
-        precisionInFlightRef.current = false;
-        setIsPrecisionScanning(false);
+        if (sessionId === featureSessionIdRef.current) {
+          precisionInFlightRef.current = false;
+          setIsPrecisionScanning(false);
+        }
       }
     },
-    [captureCurrentFrame, speak],
+    [activateExclusiveFeature, captureCurrentFrame, speak],
   );
 
   // Stop webcam cleanly and release hardware tracks
   const stopCamera = useCallback(() => {
+    activateExclusiveFeature('live_detection', { keepVoice: true });
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -872,9 +1052,10 @@ export default function App() {
     setIsRunning(false);
     setDetections([]);
     void fetch('/api/stop', { method: 'POST' }).catch(() => {});
-  }, []);
+  }, [activateExclusiveFeature]);
 
   const startCamera = useCallback(async () => {
+    activateExclusiveFeature('live_detection', { clearResults: true, keepVoice: true });
     setCameraError(null);
     setAiError(null);
     if (uploadedUrlRef.current) {
@@ -913,9 +1094,14 @@ export default function App() {
       const startT = getTranslations(settingsRef.current.language);
       speak(startT.msgStarted, 4, 'command', true);
 
-      await loadObjectDetector();
-      setIsModelLoading(false);
-      speak(startT.msgDetectionActive, 6, 'command');
+      try {
+        await loadObjectDetector();
+        setIsModelLoading(false);
+        speak(startT.msgDetectionActive, 6, 'command');
+      } catch (modelErr) {
+        console.warn('On-device detector initialization skipped:', modelErr);
+        setIsModelLoading(false);
+      }
     } catch (err) {
       stopCamera();
       const msg =
@@ -925,7 +1111,7 @@ export default function App() {
       setCameraError(msg);
       speak(msg, 3, 'command', true);
     }
-  }, [speak, stopCamera]);
+  }, [activateExclusiveFeature, speak, stopCamera]);
 
   const handleStartStop = useCallback(() => {
     if (isRunningRef.current) {
@@ -965,8 +1151,10 @@ export default function App() {
         return;
       }
 
+      const { sessionId, signal } = activateExclusiveFeature('describe_scene', {
+        clearResults: true,
+      });
       setIsDescribing(true);
-      setAiError(null);
 
       const detectedSummary = detectionsRef.current
         .slice(0, 8)
@@ -980,6 +1168,7 @@ export default function App() {
         const res = await fetch('/api/describe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal,
           body: JSON.stringify({
             imageBase64: frame.imageBase64,
             mimeType: frame.mimeType,
@@ -989,39 +1178,59 @@ export default function App() {
             language: settingsRef.current.language,
           }),
         });
+        if (sessionId !== featureSessionIdRef.current) return;
 
-        const payload = (await res.json()) as SceneAnalysisResult & { error?: string };
-        if (!res.ok) {
+        const payload = (await res.json().catch(() => ({}))) as Partial<SceneAnalysisResult> & {
+          error?: string;
+        };
+        if (sessionId !== featureSessionIdRef.current) return;
+        if (!res.ok || typeof payload.sceneSummary !== 'string') {
           throw new Error(payload.error || 'Scene analysis failed.');
         }
 
-        setSceneResult(payload);
+        const normalizedScene: SceneAnalysisResult = {
+          sceneSummary: payload.sceneSummary,
+          pathwayStatus: payload.pathwayStatus ?? 'unclear',
+          peopleCount: typeof payload.peopleCount === 'number' ? payload.peopleCount : 0,
+          people: Array.isArray(payload.people) ? payload.people : [],
+          hazards: Array.isArray(payload.hazards) ? payload.hazards : [],
+          readableText: Array.isArray(payload.readableText) ? payload.readableText : [],
+          priorityAlert: payload.priorityAlert ?? null,
+          environmentNote: payload.environmentNote ?? '',
+          timestamp: payload.timestamp ?? new Date().toISOString(),
+        };
 
-        if (payload.priorityAlert) {
+        setSceneResult(normalizedScene);
+
+        if (normalizedScene.priorityAlert) {
           spatialAudioRef.current.playDirectionalCue('ahead', 'critical');
           hapticEngineRef.current.triggerHazard('critical');
-          speak(payload.priorityAlert, 1, 'hazard', true);
+          speak(normalizedScene.priorityAlert, 1, 'hazard', true);
         }
 
         const spokenPriority: AlertPriority = focusMode === 'person' ? 5 : 6;
-        speak(payload.sceneSummary, spokenPriority, 'scene', true);
+        speak(normalizedScene.sceneSummary, spokenPriority, 'scene', true);
 
-        if (settingsRef.current.enableFacialExpression && payload.people.length > 0) {
-          const expr = payload.people.find((p) => p.apparentExpression)?.apparentExpression;
+        if (settingsRef.current.enableFacialExpression && normalizedScene.people.length > 0) {
+          const expr = normalizedScene.people.find((p) => p.apparentExpression)?.apparentExpression;
           if (expr && expr.toLowerCase() !== 'unclear') {
             speak(`Apparent facial expression: ${expr}.`, 7, 'scene');
           }
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (sessionId !== featureSessionIdRef.current) return;
         const message =
           err instanceof Error ? err.message : 'Unable to analyze the scene right now.';
         setAiError(message);
         speak(`Scene description unavailable. ${message}`, 5, 'command', true);
       } finally {
-        setIsDescribing(false);
+        if (sessionId === featureSessionIdRef.current) {
+          setIsDescribing(false);
+        }
       }
     },
-    [captureCurrentFrame, speak],
+    [activateExclusiveFeature, captureCurrentFrame, speak],
   );
 
   // --- Focused Signboard & Bus Route OCR ---
@@ -1037,33 +1246,50 @@ export default function App() {
       return;
     }
 
+    const { sessionId, signal } = activateExclusiveFeature('read_sign', {
+      clearResults: true,
+    });
     setIsReadingText(true);
-    setAiError(null);
     try {
       const res = await fetch('/api/ocr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           imageBase64: frame.imageBase64,
           mimeType: frame.mimeType,
           language: settingsRef.current.language,
         }),
       });
-      const payload = (await res.json()) as OcrResult & { error?: string };
-      if (!res.ok) {
+      if (sessionId !== featureSessionIdRef.current) return;
+      const payload = (await res.json().catch(() => ({}))) as Partial<OcrResult> & {
+        error?: string;
+      };
+      if (sessionId !== featureSessionIdRef.current) return;
+      if (!res.ok || (typeof payload.spokenSummary !== 'string' && !Array.isArray(payload.items))) {
         throw new Error(payload.error || 'Text recognition failed.');
       }
-      setOcrResult(payload);
-      speak(payload.spokenSummary, 6, 'ocr', true);
+      const normalizedOcr: OcrResult = {
+        spokenSummary:
+          payload.spokenSummary || 'No clearly readable text or signboard is visible right now.',
+        items: Array.isArray(payload.items) ? payload.items : [],
+        timestamp: payload.timestamp ?? new Date().toISOString(),
+      };
+      setOcrResult(normalizedOcr);
+      speak(normalizedOcr.spokenSummary, 6, 'ocr', true);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (sessionId !== featureSessionIdRef.current) return;
       const message =
         err instanceof Error ? err.message : 'Unable to read visible text right now.';
       setAiError(message);
       speak(`Text recognition failed. ${message}`, 5, 'command', true);
     } finally {
-      setIsReadingText(false);
+      if (sessionId === featureSessionIdRef.current) {
+        setIsReadingText(false);
+      }
     }
-  }, [captureCurrentFrame, speak]);
+  }, [activateExclusiveFeature, captureCurrentFrame, speak]);
 
   // --- PDF Module 4: Medicine Label & Expiry Recognition ---
   const identifyMedicine = useCallback(async () => {
@@ -1078,41 +1304,60 @@ export default function App() {
       return;
     }
 
+    const { sessionId, signal } = activateExclusiveFeature('medicine', {
+      clearResults: true,
+    });
     setIsScanningMedicine(true);
-    setAiError(null);
     try {
       const res = await fetch('/api/medicine', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           imageBase64: frame.imageBase64,
           mimeType: frame.mimeType,
           language: settingsRef.current.language,
         }),
       });
-      const payload = (await res.json()) as MedicineRecognitionResult & { error?: string };
-      if (!res.ok) {
+      if (sessionId !== featureSessionIdRef.current) return;
+      const payload = (await res.json().catch(() => ({}))) as Partial<MedicineRecognitionResult> & {
+        error?: string;
+      };
+      if (sessionId !== featureSessionIdRef.current) return;
+      if (!res.ok || typeof payload.spokenSummary !== 'string') {
         throw new Error(payload.error || 'Medicine recognition failed.');
       }
-      setMedicineResult(payload);
+      const normalizedMed: MedicineRecognitionResult = {
+        detected: Boolean(payload.detected),
+        medicineName: payload.medicineName || 'Unknown medicine',
+        activeIngredients: payload.activeIngredients ?? null,
+        dosageInfo: payload.dosageInfo ?? null,
+        expiryDate: payload.expiryDate ?? null,
+        expiryStatus: payload.expiryStatus ?? 'unclear',
+        usageSummary: payload.usageSummary ?? '',
+        warnings: payload.warnings ?? '',
+        spokenSummary: payload.spokenSummary,
+        timestamp: payload.timestamp ?? new Date().toISOString(),
+      };
+      setMedicineResult(normalizedMed);
 
-      if (payload.expiryStatus === 'expired') {
+      if (normalizedMed.expiryStatus === 'expired') {
         hapticEngineRef.current.triggerHazard('critical');
         spatialAudioRef.current.playDirectionalCue('ahead', 'critical');
-        speak(payload.spokenSummary, 1, 'medicine', true);
+        speak(normalizedMed.spokenSummary, 1, 'medicine', true);
       } else {
-        speak(payload.spokenSummary, 5, 'medicine', true);
+        speak(normalizedMed.spokenSummary, 5, 'medicine', true);
       }
 
-      if (payload.detected) {
+      if (normalizedMed.detected) {
         const localEntry: StoredMedicineScanRow = {
           scanId: Date.now(),
-          medicineName: payload.medicineName,
-          dosageInfo: payload.dosageInfo,
-          expiryDate: payload.expiryDate,
-          usageSummary: payload.usageSummary,
-          warnings: payload.warnings,
-          scannedAt: payload.timestamp,
+          medicineName: normalizedMed.medicineName,
+          dosageInfo: normalizedMed.dosageInfo,
+          expiryDate: normalizedMed.expiryDate,
+          usageSummary: normalizedMed.usageSummary,
+          warnings: normalizedMed.warnings,
+          scannedAt: normalizedMed.timestamp,
         };
         setMedicineScans((prev) => [localEntry, ...prev].slice(0, 25));
 
@@ -1120,24 +1365,28 @@ export default function App() {
           void authFetch('/api/medicine-scans', {
             method: 'POST',
             body: JSON.stringify({
-              medicineName: payload.medicineName,
-              dosageInfo: payload.dosageInfo,
-              expiryDate: payload.expiryDate,
-              usageSummary: payload.usageSummary,
-              warnings: payload.warnings,
+              medicineName: normalizedMed.medicineName,
+              dosageInfo: normalizedMed.dosageInfo,
+              expiryDate: normalizedMed.expiryDate,
+              usageSummary: normalizedMed.usageSummary,
+              warnings: normalizedMed.warnings,
             }),
           }).catch(() => {});
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (sessionId !== featureSessionIdRef.current) return;
       const message =
         err instanceof Error ? err.message : 'Unable to identify medicine right now.';
       setAiError(message);
       speak(`Medicine scan failed. ${message}`, 5, 'command', true);
     } finally {
-      setIsScanningMedicine(false);
+      if (sessionId === featureSessionIdRef.current) {
+        setIsScanningMedicine(false);
+      }
     }
-  }, [captureCurrentFrame, speak]);
+  }, [activateExclusiveFeature, captureCurrentFrame, speak]);
 
   // --- PDF Module 4: Currency Note & Coin Recognition ---
   const identifyCurrency = useCallback(async () => {
@@ -1152,35 +1401,649 @@ export default function App() {
       return;
     }
 
+    const { sessionId, signal } = activateExclusiveFeature('currency', {
+      clearResults: true,
+    });
     setIsScanningCurrency(true);
-    setAiError(null);
     try {
       const res = await fetch('/api/currency', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           imageBase64: frame.imageBase64,
           mimeType: frame.mimeType,
           language: settingsRef.current.language,
         }),
       });
-      const payload = (await res.json()) as CurrencyRecognitionResult & { error?: string };
-      if (!res.ok) {
+      if (sessionId !== featureSessionIdRef.current) return;
+      const payload = (await res.json().catch(() => ({}))) as Partial<CurrencyRecognitionResult> & {
+        error?: string;
+      };
+      if (sessionId !== featureSessionIdRef.current) return;
+      if (!res.ok || (typeof payload.spokenSummary !== 'string' && !Array.isArray(payload.items))) {
         throw new Error(payload.error || 'Currency recognition failed.');
       }
-      setCurrencyResult(payload);
-      speak(payload.spokenSummary, 5, 'currency', true);
+      const normalizedCurrency: CurrencyRecognitionResult = {
+        detected: Boolean(payload.detected),
+        totalAmount: typeof payload.totalAmount === 'number' ? payload.totalAmount : null,
+        currencyCode: payload.currencyCode ?? null,
+        items: Array.isArray(payload.items) ? payload.items : [],
+        spokenSummary: payload.spokenSummary || 'No currency notes or coins detected.',
+        timestamp: payload.timestamp ?? new Date().toISOString(),
+      };
+      setCurrencyResult(normalizedCurrency);
+      speak(normalizedCurrency.spokenSummary, 5, 'currency', true);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (sessionId !== featureSessionIdRef.current) return;
       const message =
         err instanceof Error ? err.message : 'Unable to identify currency right now.';
       setAiError(message);
       speak(`Currency scan failed. ${message}`, 5, 'command', true);
     } finally {
-      setIsScanningCurrency(false);
+      if (sessionId === featureSessionIdRef.current) {
+        setIsScanningCurrency(false);
+      }
     }
-  }, [captureCurrentFrame, speak]);
+  }, [activateExclusiveFeature, captureCurrentFrame, speak]);
 
-  // --- Real-Time Edge Detection Loop (MobileNetV2 + NMS + Tracker + Spatial Audio + Haptics) ---
+  // --- Full-Page Document, Menu, Receipt & Packaged Food/Product Reader ---
+  const readDocumentOrProduct = useCallback(async () => {
+    const frame = captureCurrentFrame();
+    if (!frame) {
+      speak(
+        'Camera is not active. Start Smart Assist or upload a photo of the document or product first.',
+        4,
+        'command',
+        true,
+      );
+      return;
+    }
+
+    const { sessionId, signal } = activateExclusiveFeature('read_document', {
+      clearResults: true,
+    });
+    setIsReadingDocument(true);
+    try {
+      const res = await fetch('/api/read-document', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({
+          imageBase64: frame.imageBase64,
+          mimeType: frame.mimeType,
+          language: settingsRef.current.language,
+        }),
+      });
+      if (sessionId !== featureSessionIdRef.current) return;
+      const payload = (await res.json().catch(() => ({}))) as Partial<DocumentReadResult> & {
+        error?: string;
+      };
+      if (sessionId !== featureSessionIdRef.current) return;
+      if (!res.ok || typeof payload.spokenSummary !== 'string') {
+        throw new Error(payload.error || 'Document and product reading failed.');
+      }
+      const normalizedDoc: DocumentReadResult = {
+        detected: Boolean(payload.detected),
+        documentType: payload.documentType ?? 'unknown',
+        title: payload.title || 'Scanned Document',
+        spokenSummary: payload.spokenSummary,
+        keyPoints: Array.isArray(payload.keyPoints) ? payload.keyPoints : [],
+        extractedText: payload.extractedText ?? '',
+        expiryOrDate: payload.expiryOrDate ?? null,
+        allergensOrWarnings: payload.allergensOrWarnings ?? null,
+        timestamp: payload.timestamp ?? new Date().toISOString(),
+      };
+      setDocumentResult(normalizedDoc);
+      speak(normalizedDoc.spokenSummary, 5, 'document', true);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (sessionId !== featureSessionIdRef.current) return;
+      const message =
+        err instanceof Error ? err.message : 'Unable to read document or product right now.';
+      setAiError(message);
+      speak(`Document reader failed. ${message}`, 5, 'command', true);
+    } finally {
+      if (sessionId === featureSessionIdRef.current) {
+        setIsReadingDocument(false);
+      }
+    }
+  }, [activateExclusiveFeature, captureCurrentFrame, speak]);
+
+  // --- Ask Camera Anything (Visual Q&A) ---
+  const askVisualQuestion = useCallback(
+    async (question: string) => {
+      const trimmedQ = question.trim();
+      if (!trimmedQ) return;
+
+      const frame = captureCurrentFrame();
+      if (!frame) {
+        speak(
+          'Camera is not active. Start Smart Assist or upload a photo before asking a visual question.',
+          4,
+          'command',
+          true,
+        );
+        return;
+      }
+
+      const { sessionId, signal } = activateExclusiveFeature('visual_qa', {
+        clearResults: true,
+      });
+      setIsAskingVision(true);
+      try {
+        const res = await fetch('/api/ask-vision', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            imageBase64: frame.imageBase64,
+            mimeType: frame.mimeType,
+            question: trimmedQ,
+            language: settingsRef.current.language,
+          }),
+        });
+        if (sessionId !== featureSessionIdRef.current) return;
+        const payload = (await res.json().catch(() => ({}))) as Partial<VisualQaResult> & {
+          error?: string;
+        };
+        if (sessionId !== featureSessionIdRef.current) return;
+        if (!res.ok || typeof payload.answer !== 'string') {
+          throw new Error(payload.error || 'Visual question failed.');
+        }
+        const normalizedQa: VisualQaResult = {
+          question: payload.question || trimmedQ,
+          answer: payload.answer,
+          confidence: payload.confidence ?? 'medium',
+          safetyNote: payload.safetyNote ?? null,
+          timestamp: payload.timestamp ?? new Date().toISOString(),
+        };
+        setVisualQaResult(normalizedQa);
+        const fullSpoken = normalizedQa.safetyNote
+          ? `${normalizedQa.answer} Note: ${normalizedQa.safetyNote}`
+          : normalizedQa.answer;
+        speak(fullSpoken, 5, 'qa', true);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (sessionId !== featureSessionIdRef.current) return;
+        const message =
+          err instanceof Error ? err.message : 'Unable to answer your question right now.';
+        setAiError(message);
+        speak(`Visual check failed. ${message}`, 5, 'command', true);
+      } finally {
+        if (sessionId === featureSessionIdRef.current) {
+          setIsAskingVision(false);
+        }
+      }
+    },
+    [activateExclusiveFeature, captureCurrentFrame, speak],
+  );
+
+  // --- On-Device Ambient Light Meter Check ---
+  const announceCurrentLighting = useCallback(() => {
+    const lang = settingsRef.current.language;
+    const video = videoRef.current;
+
+    if (video && isRunningRef.current && video.readyState >= 2 && video.videoWidth > 0) {
+      const c = document.createElement('canvas');
+      c.width = Math.min(320, video.videoWidth);
+      c.height = Math.min(240, video.videoHeight);
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, c.width, c.height);
+        const fresh = measureAmbientLightFromCanvas(ctx, c.width, c.height);
+        if (fresh) {
+          setLightReading(fresh);
+          lightReadingRef.current = fresh;
+          speak(formatLightReadingSpeech(fresh, lang), 4, 'utility', true);
+          return;
+        }
+      }
+    }
+
+    if (lightReadingRef.current) {
+      speak(formatLightReadingSpeech(lightReadingRef.current, lang), 4, 'utility', true);
+      return;
+    }
+
+    speak(
+      'Start the live camera first so I can measure the room lighting level.',
+      4,
+      'utility',
+      true,
+    );
+  }, [speak]);
+
+  // --- On-Device Quick Daily Utilities (Time, Date, Battery, Daily Briefing) ---
+  const announceTimeAndDate = useCallback(() => {
+    const now = new Date();
+    const lang = settingsRef.current.language;
+    const timeStr = now.toLocaleTimeString(lang, {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    const dateStr = now.toLocaleDateString(lang, {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    });
+    const msg =
+      lang === 'hi-IN'
+        ? `अभी ${timeStr} बजे हैं। आज ${dateStr} है।`
+        : lang === 'mr-IN'
+          ? `आता ${timeStr} वाजले आहेत. आज ${dateStr} आहे.`
+          : `The time is ${timeStr}, on ${dateStr}.`;
+    speak(msg, 4, 'utility', true);
+  }, [speak]);
+
+  const announceBatteryStatus = useCallback(async () => {
+    const lang = settingsRef.current.language;
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{ level: number; charging: boolean }>;
+    };
+    if (typeof nav.getBattery === 'function') {
+      try {
+        const battery = await nav.getBattery();
+        const pct = Math.round(battery.level * 100);
+        const msg =
+          lang === 'hi-IN'
+            ? `बैटरी ${pct} प्रतिशत है${battery.charging ? ' और चार्ज हो रही है' : ''}।`
+            : lang === 'mr-IN'
+              ? `बॅटरी ${pct} टक्के आहे${battery.charging ? ' आणि चार्ज होत आहे' : ''}.`
+              : `Battery is at ${pct} percent${battery.charging ? ' and currently charging' : ''}.`;
+        speak(msg, 4, 'utility', true);
+        return;
+      } catch {
+        // fall through to unsupported notice
+      }
+    }
+    speak(
+      'Battery status is not exposed by this browser. Please check your device status bar.',
+      4,
+      'utility',
+      true,
+    );
+  }, [speak]);
+
+  const announceDailyBriefing = useCallback(async () => {
+    const now = new Date();
+    const lang = settingsRef.current.language;
+    const timeStr = now.toLocaleTimeString(lang, {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    const dateStr = now.toLocaleDateString(lang, {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    });
+    const activeRemCount = remindersRef.current.filter((r) => !r.completed).length;
+
+    let batteryPart = '';
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{ level: number; charging: boolean }>;
+    };
+    if (typeof nav.getBattery === 'function') {
+      try {
+        const b = await nav.getBattery();
+        batteryPart = ` Battery is at ${Math.round(b.level * 100)} percent${b.charging ? ' and charging' : ''}.`;
+      } catch {
+        // ignore
+      }
+    }
+
+    const lightPart = lightReadingRef.current
+      ? ` Room lighting is ${lightReadingRef.current.label} at ${lightReadingRef.current.percentage} percent.`
+      : '';
+    const remPart =
+      activeRemCount === 0
+        ? ' You have no pending reminders.'
+        : ` You have ${activeRemCount} active ${activeRemCount === 1 ? 'reminder' : 'reminders'}.`;
+
+    speak(
+      `Daily briefing: It is ${timeStr} on ${dateStr}.${batteryPart}${lightPart}${remPart}`,
+      4,
+      'utility',
+      true,
+    );
+  }, [speak]);
+
+  // --- Upgraded Find My Object Radar Controller (Dedicated AI Deep Finder + Live Edge Lock + Sonar) ---
+  const runDeepObjectFind = useCallback(
+    async (targetOverride?: string, speakIfMissing = true) => {
+      const target = (targetOverride ?? findTargetRef.current ?? '').trim();
+      if (!target || deepFindInFlightRef.current) return;
+
+      const frame = captureCurrentFrame();
+      if (!frame) {
+        if (speakIfMissing) {
+          speak(
+            'Camera is not active. Start Smart Assist or upload a photo to locate objects.',
+            4,
+            'finder',
+            true,
+          );
+        }
+        return;
+      }
+
+      if (!isOnlineRef.current || settingsRef.current.processingMode === 'edge_only') {
+        if (speakIfMissing) {
+          speak(
+            `Offline mode active. Watching live edge detections for ${target}.`,
+            4,
+            'finder',
+            true,
+          );
+        }
+        return;
+      }
+
+      if (Date.now() < deepFindCooldownUntilRef.current) {
+        if (speakIfMissing) {
+          setFinderStatusText(
+            `Cloud finder cooling down briefly. Live on-device tracking for ${target} remains active.`,
+          );
+        }
+        return;
+      }
+
+      const sessionId = featureSessionIdRef.current;
+      const signal = featureAbortRef.current?.signal;
+      if (activeFeatureRef.current !== 'find_object') return;
+
+      deepFindInFlightRef.current = true;
+      setIsDeepFinding(true);
+      try {
+        const res = await fetch('/api/find-object', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({
+            imageBase64: frame.imageBase64,
+            mimeType: frame.mimeType,
+            targetObject: target,
+            language: settingsRef.current.language,
+          }),
+        });
+        if (
+          sessionId !== featureSessionIdRef.current ||
+          activeFeatureRef.current !== 'find_object'
+        ) {
+          return;
+        }
+        const payload = (await res.json().catch(() => ({}))) as Partial<FindObjectApiResult> & {
+          error?: string;
+        };
+        if (
+          sessionId !== featureSessionIdRef.current ||
+          activeFeatureRef.current !== 'find_object'
+        ) {
+          return;
+        }
+
+        if (res.status === 429) {
+          deepFindCooldownUntilRef.current = Date.now() + 45_000;
+          setFinderStatusText(
+            `AI deep scan paused briefly due to rate limit. Live edge tracking for ${target} is still active.`,
+          );
+          return;
+        }
+        if (!res.ok || typeof payload.found !== 'boolean') {
+          throw new Error(payload.error || 'Targeted object search failed.');
+        }
+
+        // Ignore stale result if user cancelled or switched targets mid-flight
+        if (
+          !findTargetRef.current ||
+          findTargetRef.current.toLowerCase() !== target.toLowerCase()
+        ) {
+          return;
+        }
+
+        const safeResult: FindObjectApiResult = {
+          found: payload.found,
+          targetQuery: payload.targetQuery || target,
+          matchedLabel: payload.matchedLabel || target,
+          confidence: typeof payload.confidence === 'number' ? payload.confidence : 0,
+          box2d: Array.isArray(payload.box2d) && payload.box2d.length === 4 ? payload.box2d : null,
+          horizontalZone: payload.horizontalZone ?? 'center',
+          verticalZone: payload.verticalZone ?? 'middle',
+          proximity: payload.proximity ?? 'Medium distance',
+          approxMeters: typeof payload.approxMeters === 'number' ? payload.approxMeters : null,
+          landmarkHint: payload.landmarkHint ?? null,
+          guidanceSpeech:
+            payload.guidanceSpeech ||
+            `I do not see ${target} in view yet. Try slowly panning the camera.`,
+          timestamp: payload.timestamp ?? new Date().toISOString(),
+        };
+
+        const lock = buildFinderLockFromApi(safeResult);
+        if (lock) {
+          setFinderLock(lock);
+          finderLockRef.current = lock;
+          setFinderStatusText(lock.guidanceSpeech);
+          spatialAudioRef.current.playFinderSonarPing(
+            lock.panX,
+            lock.closeness,
+            lock.isCentered,
+          );
+          hapticEngineRef.current.triggerFinderRadar(lock.closeness, lock.isCentered);
+          speak(lock.guidanceSpeech, 4, 'finder', true);
+          lastFinderAlertAtRef.current = Date.now();
+          wasFinderCenteredRef.current = lock.isCentered;
+        } else {
+          // Only clear an older AI lock; keep a fresh edge lock if edge detector sees it
+          if (finderLockRef.current?.source === 'ai_finder') {
+            setFinderLock(null);
+            finderLockRef.current = null;
+          }
+          setFinderStatusText(safeResult.guidanceSpeech);
+          if (speakIfMissing) {
+            speak(safeResult.guidanceSpeech, 4, 'finder', true);
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (
+          sessionId !== featureSessionIdRef.current ||
+          activeFeatureRef.current !== 'find_object'
+        ) {
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Unable to scan for that object right now.';
+        setFinderStatusText(msg);
+        if (speakIfMissing) {
+          speak(msg, 5, 'finder', true);
+        }
+      } finally {
+        if (sessionId === featureSessionIdRef.current) {
+          deepFindInFlightRef.current = false;
+          setIsDeepFinding(false);
+        }
+      }
+    },
+    [captureCurrentFrame, speak],
+  );
+
+  const handleSetFindTarget = useCallback(
+    (target: string | null) => {
+      const clean = target?.trim() || null;
+
+      if (!clean) {
+        activateExclusiveFeature('live_detection');
+        speak('Object finder stopped. Live object detection resumed.', 4, 'finder', true);
+        return;
+      }
+
+      activateExclusiveFeature('find_object', { clearResults: true });
+      setFindTargetObject(clean);
+      findTargetRef.current = clean;
+      setFinderLock(null);
+      finderLockRef.current = null;
+      setFinderStatusText(null);
+      lastFinderAlertAtRef.current = 0;
+      wasFinderCenteredRef.current = false;
+
+      setActiveView('vision');
+      const existingMatch = findBestMatchingDetection(detectionsRef.current, clean);
+      if (existingMatch) {
+        const video = videoRef.current;
+        const frameW =
+          video && video.videoWidth > 0
+            ? video.videoWidth
+            : uploadedFileDataRef.current?.naturalWidth ?? 640;
+        const frameH =
+          video && video.videoHeight > 0
+            ? video.videoHeight
+            : uploadedFileDataRef.current?.naturalHeight ?? 480;
+        const lock = buildFinderLockFromEdge(existingMatch, clean, frameW, frameH);
+        setFinderLock(lock);
+        finderLockRef.current = lock;
+        setFinderStatusText(lock.guidanceSpeech);
+        spatialAudioRef.current.playFinderSonarPing(
+          lock.panX,
+          lock.closeness,
+          lock.isCentered,
+        );
+        hapticEngineRef.current.triggerFinderRadar(lock.closeness, lock.isCentered);
+        speak(lock.guidanceSpeech, 4, 'finder', true);
+        lastFinderAlertAtRef.current = Date.now();
+        wasFinderCenteredRef.current = lock.isCentered;
+        return;
+      }
+
+      setFinderStatusText(
+        `Scanning for ${clean}... Pan slowly or let Deep AI Scan locate it.`,
+      );
+      speak(
+        `Looking for ${clean}. Scanning the camera view now.`,
+        4,
+        'finder',
+        true,
+      );
+
+      // Immediately launch dedicated targeted AI 2D Object Finder for small/non-COCO items (keys, wallet, glasses, door, medicine, etc.)
+      if (
+        (isRunningRef.current || uploadedUrlRef.current) &&
+        isOnlineRef.current &&
+        settingsRef.current.processingMode === 'hybrid'
+      ) {
+        void runDeepObjectFind(clean, true);
+      }
+    },
+    [activateExclusiveFeature, runDeepObjectFind, speak],
+  );
+
+  const handleConfirmObjectFound = useCallback(() => {
+    const target = findTargetRef.current;
+    spatialAudioRef.current.playFinderSuccessChime();
+    hapticEngineRef.current.triggerCommandAck();
+    activateExclusiveFeature('live_detection');
+    speak(
+      target
+        ? `Great! Glad you found your ${target}. Radar turned off and live detection resumed.`
+        : 'Object finder turned off.',
+      4,
+      'finder',
+      true,
+    );
+  }, [activateExclusiveFeature, speak]);
+
+  // --- Continuous Binaural Geiger/Sonar Ping Loop while Target is Locked ---
+  useEffect(() => {
+    if (
+      activeFeature !== 'find_object' ||
+      !findTargetObject ||
+      !finderLock ||
+      !finderSonarEnabled
+    ) {
+      return;
+    }
+    if (!isRunning && !uploadedImageUrl) return;
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const schedulePing = () => {
+      if (cancelled || activeFeatureRef.current !== 'find_object') return;
+      const lock = finderLockRef.current;
+      if (!lock) return;
+
+      // Pause sonar ticks while voice guidance is actively speaking so speech stays crystal clear
+      if (!voiceEngineRef.current.isSpeakingOrCoolingDown()) {
+        spatialAudioRef.current.playFinderSonarPing(
+          lock.panX,
+          lock.closeness,
+          lock.isCentered,
+        );
+        hapticEngineRef.current.triggerFinderRadar(lock.closeness, lock.isCentered);
+      }
+
+      // Hot-Cold Geiger cadence: faster as you center & move closer (~420ms -> ~1300ms)
+      const centeredBonus = lock.isCentered ? 260 : 0;
+      const intervalMs = Math.max(
+        420,
+        Math.round(1320 - lock.closeness * 620 - centeredBonus),
+      );
+      timerId = window.setTimeout(schedulePing, intervalMs);
+    };
+
+    timerId = window.setTimeout(schedulePing, 500);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [activeFeature, findTargetObject, finderLock, finderSonarEnabled, isRunning, uploadedImageUrl]);
+
+  // --- Polite Auto-Scan Loop for Small / Non-COCO Items (Keys, Wallet, Glasses, Door, Medicine) ---
+  useEffect(() => {
+    if (
+      activeFeature !== 'find_object' ||
+      !findTargetObject ||
+      !finderAutoScanEnabled ||
+      !isRunning ||
+      !isOnline
+    ) {
+      return;
+    }
+    if (settings.processingMode !== 'hybrid') return;
+
+    const id = window.setInterval(() => {
+      if (
+        activeFeatureRef.current !== 'find_object' ||
+        !findTargetRef.current ||
+        !isRunningRef.current ||
+        deepFindInFlightRef.current
+      ) {
+        return;
+      }
+      // If live edge detector currently has a fresh lock (< 2.5s old), no need to spend cloud calls
+      const currentLock = finderLockRef.current;
+      if (
+        currentLock &&
+        currentLock.source === 'edge' &&
+        Date.now() - currentLock.updatedAt < 2500
+      ) {
+        return;
+      }
+      void runDeepObjectFind(findTargetRef.current, false);
+    }, 6500);
+
+    return () => window.clearInterval(id);
+  }, [
+    activeFeature,
+    findTargetObject,
+    finderAutoScanEnabled,
+    isOnline,
+    isRunning,
+    runDeepObjectFind,
+    settings.processingMode,
+  ]);
+
+  // --- Real-Time Edge Detection Loop (MobileNetV2 + NMS + Tracker + Spatial Audio + Haptics + Light Meter + Finder Radar) ---
   useEffect(() => {
     if (!isRunning) return;
 
@@ -1205,6 +2068,19 @@ export default function App() {
           const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
           if (ctx) {
             ctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+
+            const nowLight = Date.now();
+            if (nowLight - lastLightSampleAtRef.current >= 1200) {
+              lastLightSampleAtRef.current = nowLight;
+              const reading = measureAmbientLightFromCanvas(
+                ctx,
+                video.videoWidth,
+                video.videoHeight,
+              );
+              if (reading) {
+                setLightReading(reading);
+              }
+            }
           }
 
           const { detections: tracked, alertCandidates } = trackerRef.current.update(
@@ -1217,7 +2093,62 @@ export default function App() {
 
           setDetections(tracked);
 
-          if (alertCandidates.length > 0) {
+          // Live Find My Object Radar lock update + calm directional speech guidance
+          const activeTarget = findTargetRef.current;
+          if (activeFeatureRef.current === 'find_object' && activeTarget) {
+            const matched = findBestMatchingDetection(tracked, activeTarget);
+            const nowFinder = Date.now();
+            if (matched) {
+              const nextLock = buildFinderLockFromEdge(
+                matched,
+                activeTarget,
+                video.videoWidth,
+                video.videoHeight,
+              );
+              setFinderLock(nextLock);
+              finderLockRef.current = nextLock;
+              setFinderStatusText(nextLock.guidanceSpeech);
+
+              const justCentered =
+                nextLock.isCentered && !wasFinderCenteredRef.current;
+              wasFinderCenteredRef.current = nextLock.isCentered;
+
+              if (
+                justCentered ||
+                nowFinder - lastFinderAlertAtRef.current >= 4200
+              ) {
+                lastFinderAlertAtRef.current = nowFinder;
+                const lang = settingsRef.current.language;
+                const dirPhrase = translateDirectionPhrase(matched.direction, lang);
+                const distText =
+                  matched.metricReliable && matched.approxMeters !== null
+                    ? `about ${matched.approxMeters} meters`
+                    : translateProximity(matched.proximity, lang);
+                const spokenMsg = nextLock.isCentered
+                  ? `${activeTarget} centered straight ahead, ${distText}.`
+                  : `${activeTarget} ${dirPhrase}, ${distText}. ${nextLock.horizontalInstruction}.`;
+                speak(spokenMsg, 4, 'finder', false);
+              }
+            } else {
+              // Expire stale locks if object moved out of view (2.5s for edge, 8s for AI deep finder)
+              const prevLock = finderLockRef.current;
+              if (prevLock) {
+                const maxAge = prevLock.source === 'ai_finder' ? 8000 : 2500;
+                if (nowFinder - prevLock.updatedAt > maxAge) {
+                  setFinderLock(null);
+                  finderLockRef.current = null;
+                  wasFinderCenteredRef.current = false;
+                }
+              }
+            }
+          }
+
+          // Only announce background obstacle alerts when Live Detection is the active feature on Vision view
+          if (
+            activeFeatureRef.current === 'live_detection' &&
+            activeViewRef.current === 'vision' &&
+            alertCandidates.length > 0
+          ) {
             const topAlert = alertCandidates[0];
             spatialAudioRef.current.playDirectionalCue(
               topAlert.direction,
@@ -1250,11 +2181,11 @@ export default function App() {
               method: 'POST',
               body: JSON.stringify({ detections: toPersist }),
             }).catch((err) => {
-              console.error('Detection persistence failed:', err);
+              console.warn('Detection persistence failed:', err);
             });
           }
         } catch (err) {
-          console.error('Detection frame error:', err);
+          console.warn('Detection frame skipped:', err);
         }
       }
 
@@ -1275,20 +2206,33 @@ export default function App() {
   }, [isRunning, speak]);
 
   // Cloud 2D Precision Scan runs on-demand (Precision Scan button, P shortcut,
-  // "Precision scan" voice command, or photo upload) so continuous webcam tracking
-  // stays fast on-device without exhausting cloud API quota.
+  // or "Precision scan" voice command) so only one assistive feature executes at a time.
 
-  // --- Optional Periodic Selective Scene Narration ---
+  // --- Optional Periodic Selective Scene Narration (only when Live Detection is active) ---
   useEffect(() => {
-    if (!isRunning || !settings.enableAutoScene) return;
+    if (
+      !isRunning ||
+      !settings.enableAutoScene ||
+      activeFeature !== 'live_detection' ||
+      activeView !== 'vision'
+    ) {
+      return;
+    }
     const intervalMs = Math.max(15000, settings.autoSceneIntervalSec * 1000);
     const id = window.setInterval(() => {
-      if (isRunningRef.current && !isDescribing) {
+      if (
+        isRunningRef.current &&
+        activeFeatureRef.current === 'live_detection' &&
+        activeViewRef.current === 'vision' &&
+        !isDescribing
+      ) {
         void describeScene('general');
       }
     }, intervalMs);
     return () => window.clearInterval(id);
   }, [
+    activeFeature,
+    activeView,
     describeScene,
     isDescribing,
     isRunning,
@@ -1365,12 +2309,8 @@ export default function App() {
           detectionsRef.current = tracked;
 
           if (isOnlineRef.current) {
-            await Promise.all([
-              settingsRef.current.processingMode === 'hybrid'
-                ? runCloudPrecisionScan(false)
-                : Promise.resolve(),
-              describeScene('general'),
-            ]);
+            // Run a single feature (Scene Description) on photo upload so features never collide
+            await describeScene('general');
           }
         } catch (err) {
           setIsModelLoading(false);
@@ -1378,6 +2318,10 @@ export default function App() {
             err instanceof Error ? err.message : 'Unable to process uploaded image.',
           );
         }
+      };
+      img.onerror = () => {
+        setIsModelLoading(false);
+        setAiError('Unable to read the selected image file. Please try a JPG, PNG, or WebP image.');
       };
       img.src = objectUrl;
     },
@@ -1401,7 +2345,9 @@ export default function App() {
             language: settingsRef.current.language,
           }),
         });
-        const result = (await res.json()) as VoiceCommandResult & { error?: string };
+        const result = (await res.json().catch(() => ({}))) as VoiceCommandResult & {
+          error?: string;
+        };
         if (!res.ok) {
           throw new Error(result.error || 'Could not process voice command.');
         }
@@ -1414,12 +2360,22 @@ export default function App() {
             if (!isRunningRef.current) {
               await startCamera();
             } else {
-              speak('Smart Assist is already running.', 4, 'command', true);
+              speak(
+                getTranslations(settingsRef.current.language).msgAlreadyRunning,
+                4,
+                'command',
+                true,
+              );
             }
             break;
           case 'stop':
             stopCamera();
-            speak('Smart Assist stopped.', 4, 'command', true);
+            speak(
+              getTranslations(settingsRef.current.language).msgStopped,
+              4,
+              'command',
+              true,
+            );
             break;
           case 'precision_scan':
             setActiveView('vision');
@@ -1493,6 +2449,58 @@ export default function App() {
             speak(result.spokenResponse, 5, 'command', true);
             await readSignboard();
             break;
+          case 'read_document':
+            setActiveView('vision');
+            speak(result.spokenResponse, 5, 'command', true);
+            await readDocumentOrProduct();
+            break;
+          case 'ask_vision':
+            setActiveView('vision');
+            if (result.visualQuestion) {
+              speak(result.spokenResponse, 5, 'command', true);
+              await askVisualQuestion(result.visualQuestion);
+            } else {
+              speak(
+                'Please say your question after "Ask camera", for example: Ask camera is the door open.',
+                5,
+                'command',
+                true,
+              );
+            }
+            break;
+          case 'find_object':
+            if (result.targetObject) {
+              handleSetFindTarget(result.targetObject);
+            } else {
+              speak(
+                'Please tell me which object to look for, for example: Find my bottle.',
+                4,
+                'finder',
+                true,
+              );
+            }
+            break;
+          case 'stop_find_object':
+            handleConfirmObjectFound();
+            break;
+          case 'check_lighting':
+            announceCurrentLighting();
+            break;
+          case 'toggle_screen_torch': {
+            const nextTorch = result.direction !== 'off';
+            setScreenTorchOn(nextTorch);
+            speak(result.spokenResponse, 4, 'utility', true);
+            break;
+          }
+          case 'tell_time':
+            announceTimeAndDate();
+            break;
+          case 'check_battery':
+            await announceBatteryStatus();
+            break;
+          case 'daily_briefing':
+            await announceDailyBriefing();
+            break;
           case 'identify_medicine':
             setActiveView('vision');
             speak(result.spokenResponse, 5, 'command', true);
@@ -1515,7 +2523,12 @@ export default function App() {
             break;
           case 'repeat_last':
             if (!voiceEngineRef.current.repeatLast()) {
-              speak('No previous announcement to repeat yet.', 4, 'command', true);
+              speak(
+                getTranslations(settingsRef.current.language).msgNoPrevious,
+                4,
+                'command',
+                true,
+              );
             }
             break;
           case 'navigate_home':
@@ -1528,6 +2541,7 @@ export default function App() {
                 true,
               );
             } else {
+              activateExclusiveFeature('navigation');
               setActiveView('navigation');
               speak(result.spokenResponse, 4, 'navigation', true);
               setPendingNavRequest({
@@ -1539,6 +2553,7 @@ export default function App() {
             break;
           case 'navigate_destination':
             if (result.destination) {
+              activateExclusiveFeature('navigation');
               setActiveView('navigation');
               speak(result.spokenResponse, 4, 'navigation', true);
               setPendingNavRequest({
@@ -1552,6 +2567,7 @@ export default function App() {
             break;
           case 'find_nearest':
             if (result.searchQuery) {
+              activateExclusiveFeature('navigation');
               setActiveView('navigation');
               speak(result.spokenResponse, 4, 'navigation', true);
               setPendingNavRequest({
@@ -1563,6 +2579,7 @@ export default function App() {
             break;
           case 'stop_navigation':
             setActiveRoute(null);
+            activateExclusiveFeature('live_detection');
             speak('Walking navigation stopped.', 4, 'navigation', true);
             break;
           case 'next_step': {
@@ -1647,6 +2664,22 @@ export default function App() {
               speak('Geolocation is not supported on this device.', 4, 'navigation', true);
             }
             break;
+          case 'announce_nearby_pois':
+            activateExclusiveFeature('navigation');
+            setActiveView('navigation');
+            speak(result.spokenResponse, 4, 'navigation', true);
+            setNearbyScanRequestId(Date.now());
+            break;
+          case 'toggle_landmark_alerts': {
+            const turnOn = result.direction !== 'off';
+            setSettings((prev) => ({
+              ...prev,
+              announceNearbyLandmarks: turnOn,
+              announceNearbyTransit: turnOn,
+            }));
+            speak(result.spokenResponse, 4, 'navigation', true);
+            break;
+          }
           case 'trigger_sos':
             triggerEmergencySos();
             break;
@@ -1690,6 +2723,11 @@ export default function App() {
             break;
           case 'open_tab':
             if (result.tab) {
+              if (result.tab === 'navigation') {
+                activateExclusiveFeature('navigation', { keepVoice: true });
+              } else if (result.tab === 'vision' && activeFeatureRef.current === 'navigation') {
+                activateExclusiveFeature('live_detection', { keepVoice: true });
+              }
               setActiveView(result.tab);
               if (result.tab === 'history' && userRef.current) {
                 void fetchHistory();
@@ -1708,8 +2746,22 @@ export default function App() {
             break;
           case 'set_language':
             if (result.language) {
-              setSettings((prev) => ({ ...prev, language: result.language! }));
-              voiceEngineRef.current.configure({ language: result.language });
+              setSettings((prev) => ({
+                ...prev,
+                language: result.language!,
+                browserVoiceURI: '',
+              }));
+              voiceEngineRef.current.configure({
+                language: result.language,
+                browserVoiceURI: '',
+              });
+              if (speechControllerRef.current) {
+                speechControllerRef.current.configure({
+                  language: result.language,
+                  continuous: settingsRef.current.continuousListening,
+                  inputMode: settingsRef.current.voiceInputMode,
+                });
+              }
               speak(result.spokenResponse, 4, 'command', true);
             }
             break;
@@ -1731,12 +2783,13 @@ export default function App() {
             break;
           case 'toggle_voice': {
             const enable = result.direction !== 'off';
+            const langT = getTranslations(settingsRef.current.language);
             if (enable) {
               setSettings((prev) => ({ ...prev, voiceEnabled: true }));
               voiceEngineRef.current.configure({ enabled: true });
-              speak('Voice guidance enabled.', 4, 'command', true);
+              speak(langT.msgVoiceOn, 4, 'command', true);
             } else {
-              speak('Muting voice output.', 4, 'command', true);
+              speak(langT.msgVoiceMuted, 4, 'command', true);
               window.setTimeout(() => {
                 setSettings((prev) => ({ ...prev, voiceEnabled: false }));
               }, 900);
@@ -1782,13 +2835,22 @@ export default function App() {
       }
     },
     [
+      activateExclusiveFeature,
+      announceBatteryStatus,
+      announceCurrentLighting,
+      announceDailyBriefing,
+      announceTimeAndDate,
+      askVisualQuestion,
       describeScene,
       fetchHistory,
       handleAddReminder,
       handleClearReminders,
+      handleConfirmObjectFound,
+      handleSetFindTarget,
       homeAddress,
       identifyCurrency,
       identifyMedicine,
+      readDocumentOrProduct,
       readSignboard,
       runCloudPrecisionScan,
       speak,
@@ -1814,6 +2876,7 @@ export default function App() {
           setInterimTranscript(interim);
         },
         onListeningChange: (listening) => setIsListening(listening),
+        onTranscribingChange: (transcribing) => setIsTranscribing(transcribing),
         onError: (msg) => {
           setCommandFeedback(msg);
           speak(msg, 5, 'command', true);
@@ -1823,6 +2886,7 @@ export default function App() {
       speechControllerRef.current.configure({
         language: settingsRef.current.language,
         continuous: settingsRef.current.continuousListening,
+        inputMode: settingsRef.current.voiceInputMode,
       });
     }
     return speechControllerRef.current;
@@ -1839,36 +2903,47 @@ export default function App() {
       controller.configure({
         language: settingsRef.current.language,
         continuous: settingsRef.current.continuousListening,
+        inputMode: settingsRef.current.voiceInputMode,
       });
       controller.start();
     }
   }, [ensureSpeechController, isListening]);
 
-  // Keep speech controller synchronized if continuousListening is toggled via Settings or voice command
+  // Keep speech controller synchronized if continuousListening, language, or voiceInputMode changes
   useEffect(() => {
     if (settings.continuousListening && isSpeechRecognitionSupported()) {
       const controller = ensureSpeechController();
       controller.configure({
         language: settings.language,
         continuous: true,
+        inputMode: settings.voiceInputMode,
       });
     } else if (speechControllerRef.current) {
       speechControllerRef.current.configure({
         language: settings.language,
         continuous: false,
+        inputMode: settings.voiceInputMode,
       });
     }
-  }, [ensureSpeechController, settings.continuousListening, settings.language]);
+  }, [
+    ensureSpeechController,
+    settings.continuousListening,
+    settings.language,
+    settings.voiceInputMode,
+  ]);
 
   const handleToggleContinuousListening = useCallback(() => {
     const controller = ensureSpeechController();
     setSettings((prev) => {
       const next = !prev.continuousListening;
-      controller.configure({ language: prev.language, continuous: next });
+      const langT = getTranslations(prev.language);
+      controller.configure({
+        language: prev.language,
+        continuous: next,
+        inputMode: prev.voiceInputMode,
+      });
       speak(
-        next
-          ? 'Hands-free continuous voice listening is now active. Say any command anytime.'
-          : 'Hands-free continuous voice listening paused.',
+        next ? langT.msgHandsFreeOn : langT.msgHandsFreeOff,
         4,
         'command',
         true,
@@ -1957,12 +3032,18 @@ export default function App() {
       } else if (key === 't') {
         e.preventDefault();
         void readSignboard();
+      } else if (key === 'g') {
+        e.preventDefault();
+        void readDocumentOrProduct();
       } else if (key === 'b') {
         e.preventDefault();
         void identifyMedicine();
       } else if (key === 'c') {
         e.preventDefault();
         void identifyCurrency();
+      } else if (key === 'l') {
+        e.preventDefault();
+        announceCurrentLighting();
       } else if (key === 'r') {
         e.preventDefault();
         if (!voiceEngineRef.current.repeatLast()) {
@@ -1980,11 +3061,13 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    announceCurrentLighting,
     describeScene,
     handleStartStop,
     handleToggleVoiceCommand,
     identifyCurrency,
     identifyMedicine,
+    readDocumentOrProduct,
     readSignboard,
     runCloudPrecisionScan,
     speak,
@@ -2059,6 +3142,11 @@ export default function App() {
                 key={key}
                 type="button"
                 onClick={() => {
+                  if (key === 'navigation') {
+                    activateExclusiveFeature('navigation', { keepVoice: true });
+                  } else if (key === 'vision' && activeFeatureRef.current === 'navigation') {
+                    activateExclusiveFeature('live_detection', { keepVoice: true });
+                  }
                   setActiveView(key);
                   if (key === 'history' && user) {
                     void fetchHistory();
@@ -2108,14 +3196,20 @@ export default function App() {
           <button
             type="button"
             onClick={handleToggleVoiceCommand}
+            disabled={isTranscribing}
             aria-pressed={isListening}
-            className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 cursor-pointer ${
               isListening
                 ? 'bg-blue-600 text-white hover:bg-blue-500'
                 : 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
-            {isListening ? (
+            {isTranscribing ? (
+              <>
+                <Mic className="h-3.5 w-3.5 animate-pulse text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                Transcribing ({currentLangOption.native})...
+              </>
+            ) : isListening ? (
               <>
                 <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
                 {t.listening} ({currentLangOption.native})
@@ -2123,7 +3217,7 @@ export default function App() {
             ) : (
               <>
                 <Mic className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                {t.speakCommand}
+                {t.speakCommand} · {currentLangOption.native}
               </>
             )}
           </button>
@@ -2263,6 +3357,7 @@ export default function App() {
                 isPrecisionScanning={isPrecisionScanning}
                 isDescribing={isDescribing}
                 isReadingText={isReadingText}
+                isReadingDocument={isReadingDocument}
                 isScanningMedicine={isScanningMedicine}
                 isScanningCurrency={isScanningCurrency}
                 isListening={isListening}
@@ -2273,6 +3368,16 @@ export default function App() {
                 cameraError={cameraError}
                 detections={detections}
                 uploadedImageUrl={uploadedImageUrl}
+                lightReading={lightReading}
+                screenTorchOn={screenTorchOn}
+                findTargetObject={findTargetObject}
+                finderLock={finderLock}
+                isDeepFinding={isDeepFinding}
+                finderStatusText={finderStatusText}
+                finderSonarEnabled={finderSonarEnabled}
+                finderAutoScanEnabled={finderAutoScanEnabled}
+                activeFeature={activeFeature}
+                onReturnToLiveDetection={handleReturnToLiveDetection}
                 onStartStop={handleStartStop}
                 onToggleVoice={() =>
                   setSettings((prev) => ({
@@ -2288,8 +3393,51 @@ export default function App() {
                 onPrecisionScan={() => void runCloudPrecisionScan(true)}
                 onDescribeScene={() => void describeScene('general')}
                 onReadSignboard={() => void readSignboard()}
+                onReadDocument={() => void readDocumentOrProduct()}
                 onIdentifyMedicine={() => void identifyMedicine()}
                 onIdentifyCurrency={() => void identifyCurrency()}
+                onCheckLighting={announceCurrentLighting}
+                onToggleScreenTorch={() => {
+                  setScreenTorchOn((prev) => {
+                    const next = !prev;
+                    speak(
+                      next
+                        ? 'Screen torch enabled to illuminate nearby labels.'
+                        : 'Screen torch turned off.',
+                      4,
+                      'utility',
+                      true,
+                    );
+                    return next;
+                  });
+                }}
+                onSetFindTarget={handleSetFindTarget}
+                onRunDeepObjectFind={() => void runDeepObjectFind(undefined, true)}
+                onToggleFinderSonar={() =>
+                  setFinderSonarEnabled((prev) => {
+                    const next = !prev;
+                    speak(
+                      next ? 'Finder sonar audio enabled.' : 'Finder sonar audio muted.',
+                      4,
+                      'finder',
+                      true,
+                    );
+                    return next;
+                  })
+                }
+                onToggleFinderAutoScan={() =>
+                  setFinderAutoScanEnabled((prev) => {
+                    const next = !prev;
+                    speak(
+                      next ? 'Finder auto-scan enabled.' : 'Finder auto-scan paused.',
+                      4,
+                      'finder',
+                      true,
+                    );
+                    return next;
+                  })
+                }
+                onConfirmObjectFound={handleConfirmObjectFound}
                 onToggleVoiceCommand={handleToggleVoiceCommand}
                 onUploadImage={(file) => void handleUploadImage(file)}
                 onClearUploadedImage={() => {
@@ -2299,6 +3447,8 @@ export default function App() {
                   setUploadedImageUrl(null);
                   uploadedFileDataRef.current = null;
                   setDetections([]);
+                  setFinderLock(null);
+                  finderLockRef.current = null;
                 }}
               />
 
@@ -2337,12 +3487,143 @@ export default function App() {
                   )}
                 </div>
 
-                {!sceneResult && !ocrResult && !medicineResult && !currencyResult ? (
+                {/* Ask Camera Anything (Visual Q&A) Inline Prompt */}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <HelpCircle className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                    <span>Ask About What&apos;s in View (Visual Q&amp;A)</span>
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const q = visualQaInput.trim();
+                      if (!q) return;
+                      setVisualQaInput('');
+                      void askVisualQuestion(q);
+                    }}
+                    className="flex gap-2"
+                  >
+                    <label htmlFor="visual-qa-input" className="sr-only">
+                      Ask a question about the camera view
+                    </label>
+                    <input
+                      id="visual-qa-input"
+                      type="text"
+                      value={visualQaInput}
+                      onChange={(e) => setVisualQaInput(e.target.value)}
+                      placeholder='e.g. "Is the door open?" or "How many chairs are ahead?"'
+                      disabled={isAskingVision}
+                      className="flex-1 min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAskingVision || (!isRunning && !uploadedImageUrl)}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isAskingVision ? 'Checking...' : 'Ask View'}
+                    </button>
+                  </form>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      'Is the path ahead clear?',
+                      'Is this door open or closed?',
+                      'Are there any stairs or steps?',
+                    ].map((presetQ) => (
+                      <button
+                        key={presetQ}
+                        type="button"
+                        disabled={isAskingVision || (!isRunning && !uploadedImageUrl)}
+                        onClick={() => void askVisualQuestion(presetQ)}
+                        className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        {presetQ}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {!sceneResult &&
+                !ocrResult &&
+                !documentResult &&
+                !visualQaResult &&
+                !medicineResult &&
+                !currencyResult ? (
                   <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
                     {t.scenePanelEmpty}
                   </p>
                 ) : (
                   <div className="space-y-4">
+                    {/* Visual Q&A Answer Card */}
+                    {visualQaResult && (
+                      <div className="rounded-lg border border-blue-500/40 bg-blue-500/5 p-3.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
+                            <HelpCircle className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                            <span>Visual Q&amp;A: &ldquo;{visualQaResult.question}&rdquo;</span>
+                          </div>
+                          <span className="text-[11px] uppercase font-medium text-slate-500 dark:text-slate-400">
+                            {visualQaResult.confidence} confidence
+                          </span>
+                        </div>
+                        <p className="text-sm text-slate-900 dark:text-slate-100 leading-relaxed">
+                          {visualQaResult.answer}
+                        </p>
+                        {visualQaResult.safetyNote && (
+                          <p className="text-xs text-amber-800 dark:text-amber-200">
+                            Safety note: {visualQaResult.safetyNote}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Document & Packaged Product Reader Output */}
+                    {documentResult && (
+                      <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/5 p-3.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
+                            <BookOpenText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />
+                            <span>{documentResult.title}</span>
+                          </div>
+                          <span className="text-[11px] uppercase font-medium text-slate-500 dark:text-slate-400">
+                            {(documentResult.documentType || 'other').replace('_', ' ')}
+                          </span>
+                        </div>
+                        <p className="text-sm text-slate-900 dark:text-slate-100 leading-relaxed">
+                          {documentResult.spokenSummary}
+                        </p>
+                        {(documentResult.expiryOrDate || documentResult.allergensOrWarnings) && (
+                          <div className="space-y-1 text-xs">
+                            {documentResult.expiryOrDate && (
+                              <p className="font-medium text-slate-800 dark:text-slate-200">
+                                Date / Best Before: {documentResult.expiryOrDate}
+                              </p>
+                            )}
+                            {documentResult.allergensOrWarnings && (
+                              <p className="text-amber-800 dark:text-amber-200">
+                                Allergens / Warnings: {documentResult.allergensOrWarnings}
+                              </p>
+                            )}
+                          </div>
+                        )}
+                        {(documentResult.keyPoints?.length ?? 0) > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-700 dark:text-slate-300">
+                            {(documentResult.keyPoints ?? []).map((pt, i) => (
+                              <li key={i}>{pt}</li>
+                            ))}
+                          </ul>
+                        )}
+                        {documentResult.extractedText && (
+                          <details className="text-xs text-slate-600 dark:text-slate-400">
+                            <summary className="cursor-pointer font-medium text-slate-700 dark:text-slate-300">
+                              View full extracted text
+                            </summary>
+                            <p className="mt-1.5 whitespace-pre-wrap leading-relaxed">
+                              {documentResult.extractedText}
+                            </p>
+                          </details>
+                        )}
+                      </div>
+                    )}
                     {/* Medicine Recognition Output (PDF Module 4) */}
                     {medicineResult && (
                       <div
@@ -2398,9 +3679,9 @@ export default function App() {
                         <p className="text-sm text-slate-900 dark:text-slate-100">
                           {currencyResult.spokenSummary}
                         </p>
-                        {currencyResult.items.length > 0 && (
+                        {(currencyResult.items?.length ?? 0) > 0 && (
                           <ul className="space-y-0.5 text-xs text-slate-700 dark:text-slate-300">
-                            {currencyResult.items.map((item, idx) => (
+                            {(currencyResult.items ?? []).map((item, idx) => (
                               <li key={idx}>
                                 {item.count} × {item.currency} {item.denomination} ({item.form}, {item.confidence})
                               </li>
@@ -2417,13 +3698,13 @@ export default function App() {
                           {sceneResult.sceneSummary}
                         </p>
 
-                        {sceneResult.hazards.length > 0 && (
+                        {(sceneResult.hazards?.length ?? 0) > 0 && (
                           <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-1.5">
                             <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
                               Identified Hazards
                             </p>
                             <ul className="space-y-1 text-xs text-amber-900 dark:text-amber-100">
-                              {sceneResult.hazards.map((h, i) => (
+                              {(sceneResult.hazards ?? []).map((h, i) => (
                                 <li key={`${h.type}-${i}`}>
                                   <span className="font-semibold capitalize">{h.type}</span> ({h.direction}): {h.warning}
                                 </li>
@@ -2432,14 +3713,14 @@ export default function App() {
                           </div>
                         )}
 
-                        {sceneResult.people.length > 0 && (
+                        {(sceneResult.people?.length ?? 0) > 0 && (
                           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
                             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
                               <Users className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>Visible People &amp; Activities</span>
                             </div>
                             <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                              {sceneResult.people.map((person, idx) => (
+                              {(sceneResult.people ?? []).map((person, idx) => (
                                 <div key={idx} className="py-2 space-y-0.5 text-slate-700 dark:text-slate-300">
                                   <p>
                                     <span className="font-semibold text-slate-900 dark:text-slate-100">
@@ -2468,7 +3749,7 @@ export default function App() {
                     )}
 
                     {/* OCR Text Output */}
-                    {(ocrResult || (sceneResult && sceneResult.readableText.length > 0)) && (
+                    {(ocrResult || (sceneResult && (sceneResult.readableText?.length ?? 0) > 0)) && (
                       <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
                           <FileText className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2480,7 +3761,7 @@ export default function App() {
                           </p>
                         )}
                         <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
-                          {(ocrResult?.items.length
+                          {(ocrResult?.items?.length
                             ? ocrResult.items
                             : sceneResult?.readableText ?? []
                           ).map((item, idx) => (
@@ -2489,7 +3770,7 @@ export default function App() {
                                 &ldquo;{item.text}&rdquo;
                               </span>
                               <span className="text-slate-500 dark:text-slate-400 capitalize whitespace-nowrap">
-                                {item.category.replace('_', ' ')} · {item.confidence}
+                                {(item.category || 'printed_text').replace('_', ' ')} · {item.confidence}
                               </span>
                             </li>
                           ))}
@@ -2636,9 +3917,33 @@ export default function App() {
             pendingRequest={pendingNavRequest}
             homeAddress={homeAddress}
             activeRoute={activeRoute}
-            onRouteComputed={(route) => void handleRouteComputed(route)}
-            onStopNavigation={handleStopNavigation}
+            language={settings.language}
+            announceLandmarks={settings.announceNearbyLandmarks}
+            announceTransit={settings.announceNearbyTransit}
+            announcementRadiusMeters={settings.nearbyAnnouncementRadiusMeters}
+            nearbyScanRequestId={nearbyScanRequestId}
+            onToggleLandmarks={(enabled) =>
+              setSettings((prev) => ({ ...prev, announceNearbyLandmarks: enabled }))
+            }
+            onToggleTransit={(enabled) =>
+              setSettings((prev) => ({ ...prev, announceNearbyTransit: enabled }))
+            }
+            onRouteComputed={(route) => {
+              activateExclusiveFeature('navigation', { keepVoice: true });
+              void handleRouteComputed(route);
+            }}
+            onStopNavigation={() => {
+              handleStopNavigation();
+              activateExclusiveFeature('live_detection', { keepVoice: true });
+            }}
             onSpeakNavigation={(msg) => speak(msg, 4, 'navigation', true)}
+            onSpeakPoi={(msg, dir, priority = 5) => {
+              if (activeFeatureRef.current !== 'navigation' && activeViewRef.current !== 'navigation') {
+                return;
+              }
+              spatialAudioRef.current.playDirectionalCue(dir, 'normal');
+              speak(msg, priority, 'navigation', false);
+            }}
             onStepIndexChange={(idx) =>
               setActiveRoute((prev) =>
                 prev ? { ...prev, currentStepIndex: idx } : null,
@@ -2670,6 +3975,27 @@ export default function App() {
             onToggleReminder={handleToggleReminder}
             onDeleteReminder={handleDeleteReminder}
             onSpeakText={(txt) => speak(txt, 5, 'command', true)}
+            lightReading={lightReading}
+            screenTorchOn={screenTorchOn}
+            onTellTime={announceTimeAndDate}
+            onCheckBattery={() => void announceBatteryStatus()}
+            onCheckLighting={announceCurrentLighting}
+            onToggleScreenTorch={() => {
+              setScreenTorchOn((prev) => {
+                const next = !prev;
+                speak(
+                  next
+                    ? 'Screen torch enabled to illuminate nearby labels.'
+                    : 'Screen torch turned off.',
+                  4,
+                  'utility',
+                  true,
+                );
+                return next;
+              });
+            }}
+            onDailyBriefing={() => void announceDailyBriefing()}
+            onQuickFindObject={(target) => handleSetFindTarget(target)}
           />
         )}
 
@@ -2709,6 +4035,16 @@ export default function App() {
                 intensityOverride ?? settings.haptics.intensity,
               )
             }
+            browserVoices={browserVoices}
+            hasNativeVoiceForLanguage={voiceEngineRef.current.hasNativeBrowserVoiceForLanguage(
+              settings.language,
+            )}
+            speechRecognitionSupported={speechSupported}
+            aiMicSupported={isAiMicRecordingSupported()}
+            onPreviewVoice={(overrides) => {
+              const sample = getLanguageOption(settings.language).voiceSampleText;
+              voiceEngineRef.current.previewVoice(sample, overrides);
+            }}
           />
         )}
       </main>
@@ -2730,6 +4066,40 @@ export default function App() {
           </span>
         </div>
       </footer>
+
+      {/* High-Visibility White Screen Torch Panel (for illuminating medicine strips / labels in dim rooms) */}
+      {screenTorchOn && (
+        <div
+          role="dialog"
+          aria-label="Screen Torch Light"
+          className="fixed inset-x-0 bottom-0 z-50 border-t-4 border-amber-400 bg-white text-slate-950 shadow-2xl px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-amber-100 text-amber-700 shrink-0">
+              <Flashlight className="h-6 w-6" aria-hidden="true" />
+            </div>
+            <div>
+              <p className="text-base font-bold text-slate-950">
+                Screen Torch Active
+              </p>
+              <p className="text-xs text-slate-700">
+                Hold your phone or display near a medicine label, currency note, or document to cast bright white light.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setScreenTorchOn(false);
+              speak('Screen torch turned off.', 4, 'utility', true);
+            }}
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-lg bg-slate-950 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+            Turn Off Torch
+          </button>
+        </div>
+      )}
     </div>
   );
 }

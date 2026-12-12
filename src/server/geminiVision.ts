@@ -1,17 +1,22 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
+  AiVoicePersona,
   CloudDetectedObject,
   CloudDetectionResponse,
   CurrencyRecognitionResult,
+  DocumentReadResult,
+  FindObjectApiResult,
   MedicineRecognitionResult,
   OcrResult,
   SceneAnalysisResult,
   SupportedLanguage,
+  VisualQaResult,
   VoiceCommandResult,
   VoiceIntentType,
 } from '../types/smartAssist.ts';
 
 let cachedAi: GoogleGenAI | null = null;
+let cachedTtsAi: GoogleGenAI | null = null;
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env['GEMINI_API_KEY'];
@@ -31,13 +36,33 @@ function getAiClient(): GoogleGenAI {
   return cachedAi;
 }
 
+// speechMetadata and speechConfig require v1beta (SDK 3.0+ defaults to v1).
+function getTtsAiClient(): GoogleGenAI {
+  const apiKey = process.env['GEMINI_API_KEY'];
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!cachedTtsAi) {
+    cachedTtsAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedTtsAi;
+}
+
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 // When primary model hits free-tier 429, route directly to fallback for 10 minutes
 let primaryQuotaBlockedUntil = 0;
 
-function isQuotaExhaustedError(err: unknown): boolean {
+export function isQuotaExhaustedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return (
     msg.includes('429') ||
@@ -45,6 +70,29 @@ function isQuotaExhaustedError(err: unknown): boolean {
     msg.includes('Quota exceeded') ||
     msg.includes('quota')
   );
+}
+
+function parseModelJson<T>(rawText: string, fallback: T): T {
+  const trimmed = rawText.trim();
+  if (!trimmed) return fallback;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    const start = unfenced.indexOf('{');
+    const end = unfenced.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(unfenced.slice(start, end + 1)) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
 }
 
 export function parseGeminiHttpError(
@@ -145,6 +193,24 @@ async function generateJsonWithFallback(params: {
   throw lastError ?? new Error('Cloud AI request failed.');
 }
 
+const LANGUAGE_NAMES: Record<SupportedLanguage, string> = {
+  'en-IN': 'English',
+  'hi-IN': 'Hindi',
+  'mr-IN': 'Marathi',
+  'ta-IN': 'Tamil',
+  'te-IN': 'Telugu',
+  'kn-IN': 'Kannada',
+  'gu-IN': 'Gujarati',
+  'bn-IN': 'Bengali',
+  'ml-IN': 'Malayalam',
+  'pa-IN': 'Punjabi',
+  'ur-IN': 'Urdu',
+  'es-ES': 'Spanish',
+  'fr-FR': 'French',
+  'de-DE': 'German',
+  'ar-SA': 'Arabic',
+};
+
 const LANGUAGE_DIRECTIVES: Record<SupportedLanguage, string> = {
   'en-IN': 'Respond in clear, natural English suitable for text-to-speech voice guidance.',
   'hi-IN':
@@ -161,14 +227,188 @@ const LANGUAGE_DIRECTIVES: Record<SupportedLanguage, string> = {
     'Respond in clear, natural Gujarati (Gujarati script) suitable for text-to-speech voice guidance.',
   'bn-IN':
     'Respond in clear, natural Bengali (Bengali script) suitable for text-to-speech voice guidance.',
+  'ml-IN':
+    'Respond in clear, natural Malayalam (Malayalam script) suitable for text-to-speech voice guidance.',
+  'pa-IN':
+    'Respond in clear, natural Punjabi (Gurmukhi script) suitable for text-to-speech voice guidance.',
+  'ur-IN':
+    'Respond in clear, natural Urdu (Urdu script) suitable for text-to-speech voice guidance.',
   'es-ES':
     'Respond in clear, natural Spanish suitable for text-to-speech voice guidance.',
   'fr-FR':
     'Respond in clear, natural French suitable for text-to-speech voice guidance.',
+  'de-DE':
+    'Respond in clear, natural German suitable for text-to-speech voice guidance.',
+  'ar-SA':
+    'Respond in clear, natural Arabic suitable for text-to-speech voice guidance.',
 };
 
 function languageDirective(language?: SupportedLanguage): string {
   return LANGUAGE_DIRECTIVES[language ?? 'en-IN'] ?? LANGUAGE_DIRECTIVES['en-IN'];
+}
+
+const TTS_SERVER_CACHE_LIMIT = 80;
+const ttsServerCache = new Map<string, string>();
+let ttsQuotaBlockedUntil = 0;
+
+function extractRetryDelaySeconds(err: unknown): number {
+  const msg = err instanceof Error ? err.message : String(err);
+  const retryDelayMatch = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (retryDelayMatch?.[1]) {
+    return Math.max(15, Math.min(120, Math.ceil(Number(retryDelayMatch[1]))));
+  }
+  const pleaseRetryMatch = msg.match(/Please retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (pleaseRetryMatch?.[1]) {
+    return Math.max(15, Math.min(120, Math.ceil(Number(pleaseRetryMatch[1]))));
+  }
+  return 60;
+}
+
+export type SynthesizeSpeechResult =
+  | { audioBase64: string; mimeType: 'audio/wav'; cached?: boolean }
+  | { fallbackToBrowser: true; retryAfterSec: number; reason: string };
+
+/**
+ * Generates natural multilingual speech audio (WAV, 24kHz mono 16-bit) using Gemini 3.8 Flash Lite TTS.
+ * Includes server-side LRU caching and automatic rate-limit cooldown fallback so free-tier RPM limits
+ * never produce errors or interrupt voice guidance.
+ */
+export async function synthesizeSpeechWithGemini(params: {
+  text: string;
+  language: SupportedLanguage;
+  voiceName: AiVoicePersona;
+}): Promise<SynthesizeSpeechResult> {
+  const trimmedText = params.text.trim().slice(0, 600);
+  const cacheKey = `${params.language}|${params.voiceName}|${trimmedText}`;
+
+  const cachedAudio = ttsServerCache.get(cacheKey);
+  if (cachedAudio) {
+    return {
+      audioBase64: cachedAudio,
+      mimeType: 'audio/wav',
+      cached: true,
+    };
+  }
+
+  const now = Date.now();
+  if (now < ttsQuotaBlockedUntil) {
+    return {
+      fallbackToBrowser: true,
+      retryAfterSec: Math.max(5, Math.ceil((ttsQuotaBlockedUntil - now) / 1000)),
+      reason: 'quota_cooldown',
+    };
+  }
+
+  const ttsAi = getTtsAiClient();
+  const langName = LANGUAGE_NAMES[params.language] ?? 'English';
+
+  try {
+    const response = await ttsAi.models.generateContent({
+      model: 'gemini-3.8-flash-lite-tts',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: trimmedText,
+              speechMetadata: {
+                style: `Clear, calm, friendly assistive voice guide speaking natural ${langName}`,
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: params.voiceName },
+          },
+        },
+      },
+    });
+
+    const base64Audio =
+      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      return {
+        fallbackToBrowser: true,
+        retryAfterSec: 15,
+        reason: 'empty_audio',
+      };
+    }
+
+    if (ttsServerCache.size >= TTS_SERVER_CACHE_LIMIT) {
+      const oldestKey = ttsServerCache.keys().next().value;
+      if (oldestKey) ttsServerCache.delete(oldestKey);
+    }
+    ttsServerCache.set(cacheKey, base64Audio);
+
+    return {
+      audioBase64: base64Audio,
+      mimeType: 'audio/wav',
+    };
+  } catch (err) {
+    if (isQuotaExhaustedError(err)) {
+      const retrySec = extractRetryDelaySeconds(err) + 3;
+      ttsQuotaBlockedUntil = Date.now() + retrySec * 1000;
+      return {
+        fallbackToBrowser: true,
+        retryAfterSec: retrySec,
+        reason: 'rate_limit',
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * High-accuracy multilingual audio transcription using Gemini 3.5 Transcribe.
+ * Allows listening in Marathi, Hindi, and all 15 selected languages even on browsers
+ * whose built-in Web Speech API lacks regional language support.
+ */
+export async function transcribeVoiceCommandAudio(params: {
+  audioBase64: string;
+  mimeType: string;
+  language: SupportedLanguage;
+}): Promise<{ transcript: string }> {
+  const ai = getAiClient();
+  const langName = LANGUAGE_NAMES[params.language] ?? 'English';
+  const promptText = `Transcribe this short spoken voice command for an assistive app. The user's selected language is ${langName} (${params.language}); they may speak in ${langName} or mix with English. Output ONLY the exact spoken words in clean text with no extra commentary or quotation marks. If no speech is audible, return an empty string.`;
+
+  const modelsToTry = ['gemini-3.5-transcribe', FALLBACK_MODEL];
+  let lastError: unknown = null;
+
+  for (const model of modelsToTry) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType,
+                data: params.audioBase64,
+              },
+            },
+            {
+              text: promptText,
+            },
+          ],
+        },
+      });
+      const transcript = (response.text ?? '').trim().replace(/^["']|["']$/g, '');
+      return { transcript };
+    } catch (err) {
+      lastError = err;
+      if (model === 'gemini-3.5-transcribe') {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError ?? new Error('Unable to transcribe audio right now.');
 }
 
 export interface SceneDescribeInput {
@@ -259,7 +499,7 @@ Strict accuracy rules:
       required: ['pathwayStatus', 'objects'],
     },
   });
-  const parsed = JSON.parse(rawText) as {
+  const parsed = parseModelJson<{
     pathwayStatus?: 'clear' | 'partially_obstructed' | 'obstructed' | 'unclear';
     objects?: Array<{
       objectName?: string;
@@ -269,7 +509,7 @@ Strict accuracy rules:
       approxMeters?: number | null;
       hazardLevel?: 'critical' | 'warning' | 'caution' | 'normal';
     }>;
-  };
+  }>(rawText, {});
 
   const COLOR_PREFIX_REGEX =
     /^(red|orange|yellow|green|blue|brown|black|white|grey|gray|dark|light|tan|beige|pink|purple)\s+/i;
@@ -467,7 +707,7 @@ Strict safety and honesty rules:
       ],
     },
   });
-  const parsed = JSON.parse(rawText) as Omit<SceneAnalysisResult, 'timestamp'>;
+  const parsed = parseModelJson<Partial<Omit<SceneAnalysisResult, 'timestamp'>>>(rawText, {});
 
   return {
     sceneSummary: parsed.sceneSummary || 'Unable to describe the scene clearly.',
@@ -551,7 +791,7 @@ Rules:
       required: ['spokenSummary', 'items'],
     },
   });
-  const parsed = JSON.parse(rawText) as Omit<OcrResult, 'timestamp'>;
+  const parsed = parseModelJson<Partial<Omit<OcrResult, 'timestamp'>>>(rawText, {});
 
   return {
     spokenSummary:
@@ -624,7 +864,10 @@ Strict medical safety rules:
       ],
     },
   });
-  const parsed = JSON.parse(rawText) as Omit<MedicineRecognitionResult, 'timestamp'>;
+  const parsed = parseModelJson<Partial<Omit<MedicineRecognitionResult, 'timestamp'>>>(
+    rawText,
+    {},
+  );
 
   return {
     detected: Boolean(parsed.detected),
@@ -702,7 +945,10 @@ Strict accuracy rules:
       required: ['detected', 'items', 'spokenSummary'],
     },
   });
-  const parsed = JSON.parse(rawText) as Omit<CurrencyRecognitionResult, 'timestamp'>;
+  const parsed = parseModelJson<Partial<Omit<CurrencyRecognitionResult, 'timestamp'>>>(
+    rawText,
+    {},
+  );
 
   return {
     detected: Boolean(parsed.detected),
@@ -717,56 +963,712 @@ Strict accuracy rules:
 }
 
 /**
- * Fast local regex router for zero-latency voice commands covering EVERY Smart Assist feature
- * (English + common Hindi/Marathi phrases). Unmatched natural sentences fall back to Gemini.
+ * Full-Page Document, Menu, Receipt & Packaged Food/Product Reader.
+ * Reads multi-line documents, bills, menus, or packaged grocery items including
+ * best-before/expiry dates and allergen/ingredient highlights.
  */
-export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | null {
+export async function readDocumentOrProductFromFrame(
+  imageBase64: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+  language?: SupportedLanguage,
+): Promise<DocumentReadResult> {
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const systemInstruction = `You are the Smart Assist Document and Packaged Product Reader for a visually impaired user.
+${languageDirective(language)}
+Today's reference date is ${todayIso}.
+
+Strict accuracy rules:
+1. Classify what is visible as one of: "document", "menu", "food_product", "receipt", "label", or "unknown".
+2. Read all clearly legible printed text accurately in reading order into extractedText (up to ~1200 characters). NEVER fabricate blurred or cut-off words.
+3. For packaged food or grocery products, explicitly check for Best Before / Expiry / Use By date (put in expiryOrDate, and note if expired compared to ${todayIso}) and common allergens or dietary warnings (nuts, dairy, gluten, soy, veg/non-veg mark, etc.) in allergensOrWarnings.
+4. For receipts, bills, letters, or menus, capture the key totals, dates, headings, or main items into keyPoints (up to 5 concise bullets).
+5. Create a clear, natural spokenSummary (2-4 sentences) that reads the most important information aloud first.
+6. If no readable document, menu, or product label is visible, set detected to false and tell the user clearly in spokenSummary to hold the page or package steady in good lighting.`;
+
+  const rawText = await generateJsonWithFallback({
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        },
+        {
+          text: 'Read this document, page, menu, receipt, or packaged product label thoroughly and summarize the key details aloud.',
+        },
+      ],
+    },
+    systemInstruction,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        detected: { type: Type.BOOLEAN },
+        documentType: {
+          type: Type.STRING,
+          enum: ['document', 'menu', 'food_product', 'receipt', 'label', 'unknown'],
+        },
+        title: { type: Type.STRING },
+        extractedText: { type: Type.STRING },
+        expiryOrDate: { type: Type.STRING, nullable: true },
+        allergensOrWarnings: { type: Type.STRING, nullable: true },
+        keyPoints: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
+        spokenSummary: { type: Type.STRING },
+      },
+      required: [
+        'detected',
+        'documentType',
+        'title',
+        'extractedText',
+        'keyPoints',
+        'spokenSummary',
+      ],
+    },
+  });
+
+  const parsed = parseModelJson<Partial<Omit<DocumentReadResult, 'timestamp'>>>(
+    rawText,
+    {},
+  );
+
+  return {
+    detected: Boolean(parsed.detected),
+    documentType: parsed.documentType ?? 'unknown',
+    title: parsed.title || 'Document / Product Scan',
+    extractedText: parsed.extractedText || '',
+    expiryOrDate: parsed.expiryOrDate ?? null,
+    allergensOrWarnings: parsed.allergensOrWarnings ?? null,
+    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 6) : [],
+    spokenSummary:
+      parsed.spokenSummary ||
+      'No readable document, menu, or product label could be read clearly. Please hold the item steady in good light.',
+    timestamp: new Date().toISOString(),
+  };
+}
+
+/**
+ * Ask Camera Anything (Visual Q&A) for visually impaired users.
+ * Answers custom natural-language questions about the live camera frame with strict honesty and safety rules.
+ */
+export async function answerVisualQuestionFromFrame(
+  imageBase64: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+  question: string,
+  language?: SupportedLanguage,
+): Promise<VisualQaResult> {
+  const cleanQuestion = question.trim().slice(0, 300);
+  const systemInstruction = `You are Smart Assist Visual Q&A, answering a visually impaired user's direct question about what is currently in front of their camera.
+${languageDirective(language)}
+
+Strict honesty and safety rules:
+1. Answer the user's question directly, concisely, and practically (1-3 short spoken sentences).
+2. If the answer cannot be seen clearly due to blur, framing, or low lighting, set confidence to "low" and state honestly what is unclear or suggest how to adjust the camera.
+3. NEVER claim that a road, traffic signal, or intersection is safe to cross. If the question involves traffic, crossing, fire, stoves, knives, or hazards, include a cautious safetyNote.
+4. NEVER mention skin tone, complexion, race, or attach colour adjectives to people (never say "brown man", "black person", "white woman", etc.). Refer to people neutrally (e.g., "a person").`;
+
+  const rawText = await generateJsonWithFallback({
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        },
+        {
+          text: `User question about this camera view: "${cleanQuestion}"`,
+        },
+      ],
+    },
+    systemInstruction,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        answer: { type: Type.STRING },
+        confidence: {
+          type: Type.STRING,
+          enum: ['high', 'medium', 'low'],
+        },
+        safetyNote: { type: Type.STRING, nullable: true },
+      },
+      required: ['answer', 'confidence'],
+    },
+  });
+
+  const parsed = parseModelJson<Partial<Omit<VisualQaResult, 'question' | 'timestamp'>>>(
+    rawText,
+    {},
+  );
+
+  return {
+    question: cleanQuestion,
+    answer:
+      parsed.answer ||
+      'I could not see clearly enough to answer that question. Please point the camera steadily toward the subject.',
+    confidence: parsed.confidence ?? 'low',
+    safetyNote: parsed.safetyNote ?? null,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+/**
+ * Dedicated Targeted 2D Object Finder for "Find My Object Radar".
+ * Searches specifically for the exact user-requested item (including small or non-COCO items
+ * like keys, wallet, glasses, medicine strip, charger, door, watch, shoes, cane, remote, etc.)
+ * and returns tight [ymin, xmin, ymax, xmax] (0-1000) coordinates, directional aiming guidance,
+ * and a contextual landmark clue (e.g. "on the table next to the laptop").
+ */
+export async function findSpecificObjectInFrame(
+  imageBase64: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+  targetObject: string,
+  language?: SupportedLanguage,
+): Promise<FindObjectApiResult> {
+  const cleanTarget = targetObject.trim().slice(0, 60);
+  const systemInstruction = `You are Smart Assist's Precision Object Finder Radar helping a visually impaired user locate a specific item: "${cleanTarget}".
+${languageDirective(language)}
+
+Strict accuracy and aiming rules:
+1. Carefully inspect the ENTIRE frame (including tables, floors, counters, hands, shelves, corners, and edges) for "${cleanTarget}" or its closest natural equivalent (e.g., "keys" = house/car keys/keychain; "glasses" = eyeglasses/spectacles/sunglasses; "phone" = smartphone/mobile; "bag" = backpack/handbag/purse; "cup" = mug/glass; "medicine" = pill strip/bottle/box).
+2. If you genuinely see the target object clearly, set found = true, return a tight integer box_2d [ymin, xmin, ymax, xmax] scaled 0 to 1000, and compute:
+   - horizontalZone: "far_left" (center x < 220), "left" (220-400), "center" (400-600), "right" (600-780), or "far_right" (> 780).
+   - verticalZone: "top" (center y < 330), "middle" (330-670), or "bottom" (> 670).
+   - landmarkHint: a short concrete spatial clue of what it is resting on or next to (e.g., "on the desk to the right of the laptop", "on the floor near the door").
+   - guidanceSpeech: 1-2 short, unmistakable spoken directions telling the user how to aim or reach (e.g., "Found your keys slightly to your right, near, on the desk beside the mug.").
+3. NEVER hallucinate or guess if the target object is NOT clearly visible. If not visible, set found = false, box_2d = null, confidence = 0, and give a brief helpful guidanceSpeech suggesting how to scan (e.g., "I don't see your keys in this view. Slowly pan left or right, or tilt slightly down toward surfaces.").
+4. NEVER mention skin tone, race, or attach colour adjectives to people.`;
+
+  const rawText = await generateJsonWithFallback({
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        },
+        {
+          text: `Locate "${cleanTarget}" in this camera frame and provide tight 0-1000 bounding box coordinates and step-by-step directional guidance.`,
+        },
+      ],
+    },
+    systemInstruction,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        found: { type: Type.BOOLEAN },
+        matchedLabel: { type: Type.STRING },
+        confidence: { type: Type.NUMBER },
+        box_2d: {
+          type: Type.ARRAY,
+          items: { type: Type.INTEGER },
+          nullable: true,
+          description: '[ymin, xmin, ymax, xmax] normalized 0 to 1000 when found is true',
+        },
+        horizontalZone: {
+          type: Type.STRING,
+          enum: ['far_left', 'left', 'center', 'right', 'far_right'],
+        },
+        verticalZone: {
+          type: Type.STRING,
+          enum: ['top', 'middle', 'bottom'],
+        },
+        proximity: {
+          type: Type.STRING,
+          enum: ['Very near', 'Near', 'Medium distance', 'Far'],
+        },
+        approxMeters: { type: Type.NUMBER, nullable: true },
+        landmarkHint: { type: Type.STRING, nullable: true },
+        guidanceSpeech: { type: Type.STRING },
+      },
+      required: [
+        'found',
+        'matchedLabel',
+        'confidence',
+        'horizontalZone',
+        'verticalZone',
+        'proximity',
+        'guidanceSpeech',
+      ],
+    },
+  });
+
+  const parsed = parseModelJson<{
+    found?: boolean;
+    matchedLabel?: string;
+    confidence?: number;
+    box_2d?: number[] | null;
+    horizontalZone?: FindObjectApiResult['horizontalZone'];
+    verticalZone?: FindObjectApiResult['verticalZone'];
+    proximity?: FindObjectApiResult['proximity'];
+    approxMeters?: number | null;
+    landmarkHint?: string | null;
+    guidanceSpeech?: string;
+  }>(rawText, {});
+
+  let box2d: [number, number, number, number] | null = null;
+  if (parsed.found && Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4) {
+    const ymin = Math.max(0, Math.min(990, Math.round(parsed.box_2d[0] ?? 0)));
+    const xmin = Math.max(0, Math.min(990, Math.round(parsed.box_2d[1] ?? 0)));
+    const ymax = Math.max(ymin + 10, Math.min(1000, Math.round(parsed.box_2d[2] ?? 1000)));
+    const xmax = Math.max(xmin + 10, Math.min(1000, Math.round(parsed.box_2d[3] ?? 1000)));
+    box2d = [ymin, xmin, ymax, xmax];
+  }
+
+  // Derive horizontal/vertical zone directly from box2d when available so UI & audio are 100% consistent
+  let horizontalZone: FindObjectApiResult['horizontalZone'] = parsed.horizontalZone ?? 'center';
+  let verticalZone: FindObjectApiResult['verticalZone'] = parsed.verticalZone ?? 'middle';
+  if (box2d) {
+    const cx = (box2d[1] + box2d[3]) / 2;
+    const cy = (box2d[0] + box2d[2]) / 2;
+    horizontalZone =
+      cx < 220
+        ? 'far_left'
+        : cx < 400
+          ? 'left'
+          : cx <= 600
+            ? 'center'
+            : cx <= 780
+              ? 'right'
+              : 'far_right';
+    verticalZone = cy < 330 ? 'top' : cy <= 670 ? 'middle' : 'bottom';
+  }
+
+  const found = Boolean(parsed.found && (box2d !== null || (parsed.confidence ?? 0) >= 0.45));
+
+  return {
+    found,
+    targetQuery: cleanTarget,
+    matchedLabel: (parsed.matchedLabel || cleanTarget).trim().slice(0, 50),
+    confidence: found
+      ? Math.max(0.45, Math.min(0.99, Number(parsed.confidence) || 0.85))
+      : 0,
+    box2d: found ? box2d : null,
+    horizontalZone,
+    verticalZone,
+    proximity: parsed.proximity ?? 'Medium distance',
+    approxMeters:
+      typeof parsed.approxMeters === 'number' &&
+      parsed.approxMeters >= 0.2 &&
+      parsed.approxMeters <= 20
+        ? Math.round(parsed.approxMeters * 2) / 2
+        : null,
+    landmarkHint: found && parsed.landmarkHint ? parsed.landmarkHint.trim().slice(0, 140) : null,
+    guidanceSpeech:
+      parsed.guidanceSpeech ||
+      (found
+        ? `Found ${cleanTarget} ${horizontalZone.replace('_', ' ')}.`
+        : `${cleanTarget} is not visible in this view. Slowly pan the camera left or right.`),
+    timestamp: new Date().toISOString(),
+  };
+}
+
+const FAST_REPLIES: Record<
+  string,
+  Partial<Record<SupportedLanguage, string>> & { 'en-IN': string }
+> = {
+  open_vision: {
+    'en-IN': 'Opening Live Vision.',
+    'hi-IN': 'लाइव विज़न खोल रहा हूँ।',
+    'mr-IN': 'लाइव्ह व्हिजन उघडत आहे.',
+  },
+  open_navigation: {
+    'en-IN': 'Opening Walking Navigation.',
+    'hi-IN': 'पैदल नेविगेशन खोल रहा हूँ।',
+    'mr-IN': 'चालण्याचे नेव्हिगेशन उघडत आहे.',
+  },
+  open_safety: {
+    'en-IN': 'Opening Safety, SOS, and Tools.',
+    'hi-IN': 'सुरक्षा और SOS टूल खोल रहा हूँ।',
+    'mr-IN': 'सुरक्षा आणि SOS साधने उघडत आहे.',
+  },
+  open_history: {
+    'en-IN': 'Opening Detection and Alert History.',
+    'hi-IN': 'पहचान और अलर्ट इतिहास खोल रहा हूँ।',
+    'mr-IN': 'ओळख आणि इशारे इतिहास उघडत आहे.',
+  },
+  open_settings: {
+    'en-IN': 'Opening Settings.',
+    'hi-IN': 'सेटिंग्स खोल रहा हूँ।',
+    'mr-IN': 'सेटिंग्ज उघडत आहे.',
+  },
+  sos: {
+    'en-IN': 'Activating Emergency SOS now.',
+    'hi-IN': 'इमरजेंसी SOS अभी चालू कर रहा हूँ।',
+    'mr-IN': 'इमर्जन्सी SOS आता सुरू करत आहे.',
+  },
+  start: {
+    'en-IN': 'Starting Smart Assist live vision.',
+    'hi-IN': 'स्मार्ट असिस्ट लाइव विज़न शुरू कर रहा हूँ।',
+    'mr-IN': 'स्मार्ट असिस्ट लाइव्ह व्हिजन सुरू करत आहे.',
+  },
+  stop: {
+    'en-IN': 'Stopping Smart Assist live vision.',
+    'hi-IN': 'स्मार्ट असिस्ट रोक रहा हूँ।',
+    'mr-IN': 'स्मार्ट असिस्ट थांबवत आहे.',
+  },
+  precision_scan: {
+    'en-IN': 'Running precision object scan now.',
+    'hi-IN': 'सटीक वस्तु स्कैन शुरू कर रहा हूँ।',
+    'mr-IN': 'अचूक वस्तू स्कॅन सुरू करत आहे.',
+  },
+  stop_nav: {
+    'en-IN': 'Stopping walking navigation.',
+    'hi-IN': 'पैदल नेविगेशन रोक रहा हूँ।',
+    'mr-IN': 'चालण्याचे नेव्हिगेशन थांबवत आहे.',
+  },
+  next_step: {
+    'en-IN': 'Moving to the next walking step.',
+    'hi-IN': 'अगले कदम पर जा रहा हूँ।',
+    'mr-IN': 'पुढील पायरीवर जात आहे.',
+  },
+  prev_step: {
+    'en-IN': 'Going back to the previous walking step.',
+    'hi-IN': 'पिछले कदम पर जा रहा हूँ।',
+    'mr-IN': 'मागील पायरीवर जात आहे.',
+  },
+  repeat_step: {
+    'en-IN': 'Repeating the current walking step.',
+    'hi-IN': 'वर्तमान निर्देश दोहरा रहा हूँ।',
+    'mr-IN': 'सध्याची पायरी पुन्हा सांगत आहे.',
+  },
+  where_am_i: {
+    'en-IN': 'Checking your current GPS location.',
+    'hi-IN': 'आपकी वर्तमान जीपीएस लोकेशन जांच रहा हूँ।',
+    'mr-IN': 'तुमचे सध्याचे जीपीएस स्थान तपासत आहे.',
+  },
+  nearby_pois: {
+    'en-IN': 'Checking nearby landmarks and public transit stations.',
+    'hi-IN': 'आसपास के प्रमुख स्थान और बस या ट्रेन स्टेशन खोज रहा हूँ।',
+    'mr-IN': 'जवळचे महत्त्वाचे ठिकाण आणि बस किंवा रेल्वे स्टेशन तपासत आहे.',
+  },
+  landmark_alerts_on: {
+    'en-IN': 'Nearby landmark and public transit announcements enabled.',
+    'hi-IN': 'आसपास के लैंडमार्क और स्टेशन की सूचना चालू कर दी गई है।',
+    'mr-IN': 'जवळचे लँडमार्क आणि स्टेशन सूचना सुरू केल्या आहेत.',
+  },
+  landmark_alerts_off: {
+    'en-IN': 'Nearby landmark and public transit announcements paused.',
+    'hi-IN': 'आसपास के लैंडमार्क और स्टेशन की सूचना बंद कर दी गई है।',
+    'mr-IN': 'जवळचे लँडमार्क आणि स्टेशन सूचना थांबवल्या आहेत.',
+  },
+  medicine: {
+    'en-IN': 'Scanning medicine label now.',
+    'hi-IN': 'दवा का लेबल स्कैन कर रहा हूँ।',
+    'mr-IN': 'औषधाचे लेबल स्कॅन करत आहे.',
+  },
+  currency: {
+    'en-IN': 'Identifying currency notes now.',
+    'hi-IN': 'नोट और पैसे पहचान रहा हूँ।',
+    'mr-IN': 'चलनी नोटा ओळखत आहे.',
+  },
+  read_sign: {
+    'en-IN': 'Reading visible text and signboards.',
+    'hi-IN': 'सामने लिखा टेक्स्ट और बोर्ड पढ़ रहा हूँ।',
+    'mr-IN': 'समोरचा मजकूर आणि फलक वाचत आहे.',
+  },
+  read_document: {
+    'en-IN': 'Reading the document or product label now.',
+    'hi-IN': 'दस्तावेज़ या उत्पाद का लेबल पढ़ रहा हूँ।',
+    'mr-IN': 'कागदपत्र किंवा उत्पादनाचे लेबल वाचत आहे.',
+  },
+  ask_vision: {
+    'en-IN': 'Checking the camera view to answer your question.',
+    'hi-IN': 'आपके प्रश्न का उत्तर देने के लिए कैमरा देख रहा हूँ।',
+    'mr-IN': 'तुमच्या प्रश्नाचे उत्तर देण्यासाठी कॅमेरा तपासत आहे.',
+  },
+  stop_finder: {
+    'en-IN': 'Object finder stopped.',
+    'hi-IN': 'वस्तु खोजना बंद कर दिया गया है।',
+    'mr-IN': 'वस्तू शोधणे थांबवले आहे.',
+  },
+  check_lighting: {
+    'en-IN': 'Checking the room lighting level now.',
+    'hi-IN': 'कमरे की रोशनी जांच रहा हूँ।',
+    'mr-IN': 'खोलीतील प्रकाश पातळी तपासत आहे.',
+  },
+  torch_on: {
+    'en-IN': 'Turning on the bright screen torch to help illuminate nearby labels.',
+    'hi-IN': 'पास के लेबल देखने के लिए स्क्रीन टॉर्च चालू कर रहा हूँ।',
+    'mr-IN': 'जवळचे लेबल वाचण्यासाठी स्क्रीन टॉर्च सुरू करत आहे.',
+  },
+  torch_off: {
+    'en-IN': 'Turning off the screen torch.',
+    'hi-IN': 'स्क्रीन टॉर्च बंद कर रहा हूँ।',
+    'mr-IN': 'स्क्रीन टॉर्च बंद करत आहे.',
+  },
+  tell_time: {
+    'en-IN': 'Checking current time and date.',
+    'hi-IN': 'वर्तमान समय और तारीख बता रहा हूँ।',
+    'mr-IN': 'सध्याची वेळ आणि तारीख सांगत आहे.',
+  },
+  check_battery: {
+    'en-IN': 'Checking device battery level.',
+    'hi-IN': 'बैटरी का स्तर जांच रहा हूँ।',
+    'mr-IN': 'बॅटरीची पातळी तपासत आहे.',
+  },
+  daily_briefing: {
+    'en-IN': 'Preparing your quick daily status briefing.',
+    'hi-IN': 'आपकी दैनिक स्थिति जानकारी तैयार कर रहा हूँ।',
+    'mr-IN': 'तुमची दैनंदिन माहिती तयार करत आहे.',
+  },
+  describe_scene: {
+    'en-IN': 'Analyzing your surroundings now.',
+    'hi-IN': 'आपके आसपास का दृश्य जांच रहा हूँ।',
+    'mr-IN': 'तुमच्या आजूबाजूचे दृश्य तपासत आहे.',
+  },
+  check_front: {
+    'en-IN': 'Checking what is in front of you.',
+    'hi-IN': 'आपके सामने क्या है, देख रहा हूँ।',
+    'mr-IN': 'तुमच्या समोर काय आहे ते तपासत आहे.',
+  },
+  check_left: {
+    'en-IN': 'Checking your left side.',
+    'hi-IN': 'आपके बाईं ओर देख रहा हूँ।',
+    'mr-IN': 'तुमच्या डाव्या बाजूला तपासत आहे.',
+  },
+  check_right: {
+    'en-IN': 'Checking your right side.',
+    'hi-IN': 'आपके दाईं ओर देख रहा हूँ।',
+    'mr-IN': 'तुमच्या उजव्या बाजूला तपासत आहे.',
+  },
+  identify_person: {
+    'en-IN': 'Checking for people in view.',
+    'hi-IN': 'सामने दिखाई देने वाले लोगों की जांच कर रहा हूँ।',
+    'mr-IN': 'समोर दिसणाऱ्या व्यक्तींची तपासणी करत आहे.',
+  },
+  repeat_last: {
+    'en-IN': 'Repeating the last announcement.',
+    'hi-IN': 'पिछली सूचना दोहरा रहा हूँ।',
+    'mr-IN': 'मागील सूचना पुन्हा सांगत आहे.',
+  },
+  navigate_home: {
+    'en-IN': 'Starting walking navigation home.',
+    'hi-IN': 'घर के लिए पैदल नेविगेशन शुरू कर रहा हूँ।',
+    'mr-IN': 'घरी जाण्यासाठी चालण्याचे नेव्हिगेशन सुरू करत आहे.',
+  },
+  faster: {
+    'en-IN': 'Increasing speech speed.',
+    'hi-IN': 'बोलने की गति बढ़ा रहा हूँ।',
+    'mr-IN': 'बोलण्याचा वेग वाढवत आहे.',
+  },
+  slower: {
+    'en-IN': 'Slowing down speech speed.',
+    'hi-IN': 'बोलने की गति धीमी कर रहा हूँ।',
+    'mr-IN': 'बोलण्याचा वेग कमी करत आहे.',
+  },
+  vol_up: {
+    'en-IN': 'Increasing voice volume.',
+    'hi-IN': 'आवाज़ बढ़ा रहा हूँ।',
+    'mr-IN': 'आवाज वाढवत आहे.',
+  },
+  vol_down: {
+    'en-IN': 'Lowering voice volume.',
+    'hi-IN': 'आवाज़ कम कर रहा हूँ।',
+    'mr-IN': 'आवाज कमी करत आहे.',
+  },
+  help: {
+    'en-IN':
+      'You can say: Start Smart Assist, Find my bottle, Read document, Ask camera if the door is open, Check lighting, What time is it, Check battery, Identify medicine, Identify currency, Go home, or Emergency SOS.',
+    'hi-IN':
+      'आप कह सकते हैं: स्मार्ट असिस्ट शुरू करो, मेरी बोतल ढूंढो, दस्तावेज़ पढ़ो, रोशनी कितनी है, कितने बजे हैं, बैटरी कितनी है, दवा पहचानो, पैसे गिनो, घर जाना है, या इमरजेंसी SOS।',
+    'mr-IN':
+      'तुम्ही म्हणू शकता: स्मार्ट असिस्ट सुरू करा, माझी बाटली शोधा, कागदपत्र वाचा, प्रकाश किती आहे, किती वाजले, बॅटरी किती आहे, औषध ओळखा, पैसे मोजा, घरी जायचे आहे, किंवा इमर्जन्सी SOS.',
+  },
+};
+
+function quickReply(key: keyof typeof FAST_REPLIES, language: SupportedLanguage): string {
+  return FAST_REPLIES[key]?.[language] ?? FAST_REPLIES[key]?.['en-IN'] ?? '';
+}
+
+/**
+ * Fast local regex router for zero-latency voice commands covering EVERY Smart Assist feature
+ * across English, Marathi, Hindi (Devanagari & Romanized), and language switching for all 15 languages.
+ * Unmatched natural sentences in any language fall back to Gemini.
+ */
+export function matchFastVoiceCommand(
+  transcript: string,
+  language: SupportedLanguage = 'en-IN',
+): VoiceCommandResult | null {
   const clean = transcript.trim().toLowerCase().replace(/[?.!,।]+$/g, '');
 
-  // --- Tab / Screen Switching (checked first so "Open Safety and SOS" opens the tab instead of firing SOS) ---
-  if (/^(open|go to|show|switch to)\s*(live\s*vision|camera\s*tab|home screen|vision)$/.test(clean)) {
-    return { intent: 'open_tab', tab: 'vision', spokenResponse: 'Opening Live Vision.' };
+  // --- Language Switching (checked early so switching works from any language!) ---
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बदल|बोलो|बोला|सुनो|ऐका).*(hindi|हिंदी|हिन्दी)|^(हिंदी|हिन्दी|hindi)\s*(बोलो|बोला|में|मध्ये|करो|करा)?$/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'hi-IN',
+      spokenResponse: 'भाषा हिंदी में बदल गई है। अब मैं हिंदी में सुनूँगा और बोलूँगा।',
+    };
   }
-  if (/^(open|go to|show|switch to)\s*(navigation|maps|route|walking navigation)$/.test(clean)) {
-    return { intent: 'open_tab', tab: 'navigation', spokenResponse: 'Opening Walking Navigation.' };
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बदल|बोलो|बोला|सुनो|ऐका).*(marathi|मराठी)|^(मराठी|marathi)\s*(बोला|बोलो|मध्ये|में|करा|करो|त बोला)?$/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'mr-IN',
+      spokenResponse: 'भाषा मराठीमध्ये बदलली आहे. आता मी मराठीत ऐकेन आणि बोलेन.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(tamil|தமிழ்|तमिल|तामिळ)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'ta-IN',
+      spokenResponse: 'மொழி தமிழுக்கு மாற்றப்பட்டது. இப்போது தமிழில் கேட்டுப் பேசுவேன்.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(telugu|తెలుగు|तेलुगु|तेलुगू)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'te-IN',
+      spokenResponse: 'భాష తెలుగులోకి మార్చబడింది. ఇప్పుడు తెలుగులో విని మాట్లాడుతాను.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(kannada|ಕನ್ನಡ|कन्नड़|कन्नड)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'kn-IN',
+      spokenResponse: 'ಭಾಷೆಯನ್ನು ಕನ್ನಡಕ್ಕೆ ಬದಲಾಯಿಸಲಾಗಿದೆ. ಈಗ ಕನ್ನಡದಲ್ಲಿ ಕೇಳಿ ಮಾತನಾಡುತ್ತೇನೆ.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(gujarati|ગુજરાતી|गुजराती)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'gu-IN',
+      spokenResponse: 'ભાષા ગુજરાતીમાં બદલાઈ ગઈ છે. હવે હું ગુજરાતીમાં સાંભળીશ અને બોલીશ.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(bengali|bangla|বাংলা|बंगाली)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'bn-IN',
+      spokenResponse: 'ভাষা বাংলায় পরিবর্তন করা হয়েছে। এখন আমি বাংলায় শুনব এবং বলব।',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(malayalam|മലയാളം|मलयालम)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'ml-IN',
+      spokenResponse: 'ഭാഷ മലയാളത്തിലേക്ക് മാറ്റി. ഇനി മലയാളത്തിൽ കേൾക്കുകയും സംസാരിക്കുകയും ചെയ്യും.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(punjabi|ਪੰਜਾਬੀ|पंजाबी)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'pa-IN',
+      spokenResponse: 'ਭਾਸ਼ਾ ਪੰਜਾਬੀ ਵਿੱਚ ਬਦਲ ਗਈ ਹੈ। ਹੁਣ ਮੈਂ ਪੰਜਾਬੀ ਵਿੱਚ ਸੁਣਾਂਗਾ ਅਤੇ ਬੋਲਾਂਗਾ।',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|बदलो|बोला).*(urdu|اردو|उर्दू)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'ur-IN',
+      spokenResponse: 'زبان اردو میں تبدیل ہو گئی ہے۔ اب میں اردو میں سنوں گا اور بولوں گا۔',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|cambiar).*(spanish|español|espanol|स्पेनिश)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'es-ES',
+      spokenResponse: 'Idioma cambiado a español. Escuchando y hablando en español.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|passer).*(french|français|francais|फ्रेंच)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'fr-FR',
+      spokenResponse: 'Langue changée en français. Écoute et parole en français.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|wechseln).*(german|deutsch|जर्मन)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'de-DE',
+      spokenResponse: 'Sprache auf Deutsch umgestellt. Ich höre und spreche jetzt auf Deutsch.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen).*(arabic|العربية|अरबी)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'ar-SA',
+      spokenResponse: 'تم تغيير اللغة إلى العربية. سأستمع وأتحدث الآن باللغة العربية.',
+    };
+  }
+  if (/(switch|change|set|speak|talk|use|listen|cambiar|passer|बदलो|बोला|बोलो).*(english|inglés|anglais|अंग्रेजी|अंग्रेज़ी|इंग्रजी|इंग्लिश)/.test(clean)) {
+    return {
+      intent: 'set_language',
+      language: 'en-IN',
+      spokenResponse: 'Language switched to English. Listening and speaking in English.',
+    };
+  }
+
+  // --- Tab / Screen Switching ---
+  if (
+    /^(open|go to|show|switch to)\s*(live\s*vision|camera\s*tab|home screen|vision)$/.test(clean) ||
+    /(लाइव विज़न|लाइव्ह व्हिजन|कैमरा खोलो|कॅमेरा उघडा)/.test(clean)
+  ) {
+    return { intent: 'open_tab', tab: 'vision', spokenResponse: quickReply('open_vision', language) };
+  }
+  if (
+    /^(open|go to|show|switch to)\s*(navigation|maps|route|walking navigation)$/.test(clean) ||
+    /(नेविगेशन खोलो|नेव्हिगेशन उघडा|मैप खोलो|नकाशा उघडा)/.test(clean)
+  ) {
+    return { intent: 'open_tab', tab: 'navigation', spokenResponse: quickReply('open_navigation', language) };
   }
   if (
     /^(open|go to|show|switch to)\s*(safety(\s*(and|&)\s*sos)?|sos\s*tab|tools|reminders|contacts|emergency contacts)$/.test(
       clean,
-    )
+    ) ||
+    /(सुरक्षा खोलो|सुरक्षा उघडा)/.test(clean)
   ) {
-    return { intent: 'open_tab', tab: 'safety', spokenResponse: 'Opening Safety, SOS, and Tools.' };
+    return { intent: 'open_tab', tab: 'safety', spokenResponse: quickReply('open_safety', language) };
   }
-  if (/^(open|go to|show|switch to)\s*(history|logs|records|activity)$/.test(clean)) {
-    return { intent: 'open_tab', tab: 'history', spokenResponse: 'Opening Detection and Alert History.' };
+  if (
+    /^(open|go to|show|switch to)\s*(history|logs|records|activity)$/.test(clean) ||
+    /(इतिहास खोलो|इतिहास उघडा|हिस्ट्री खोलो)/.test(clean)
+  ) {
+    return { intent: 'open_tab', tab: 'history', spokenResponse: quickReply('open_history', language) };
   }
-  if (/^(open|go to|show|switch to)\s*(settings|preferences|options)$/.test(clean)) {
-    return { intent: 'open_tab', tab: 'settings', spokenResponse: 'Opening Settings.' };
+  if (
+    /^(open|go to|show|switch to)\s*(settings|preferences|options)$/.test(clean) ||
+    /(सेटिंग्स खोलो|सेटिंग्ज उघडा|सेटिंग उघडा)/.test(clean)
+  ) {
+    return { intent: 'open_tab', tab: 'settings', spokenResponse: quickReply('open_settings', language) };
   }
 
   // --- Emergency SOS (Priority 1) ---
   if (
-    /(emergency|trigger sos|send sos|\bsos\b|call for help|i need help|help me now|मदद|आणीबाणी)/.test(
+    /(emergency|trigger sos|send sos|\bsos\b|call for help|i need help|help me now|मदद करो|बचाओ|इमरजेंसी|आणीबाणी|मदत करा|वाचवा|madad karo|madat kara)/.test(
       clean,
     )
   ) {
     return {
       intent: 'trigger_sos',
-      spokenResponse: 'Activating Emergency SOS now.',
+      spokenResponse: quickReply('sos', language),
     };
   }
 
-  // --- Reminders (checked before medicine/currency so "Remind me to take medicine..." sets a reminder) ---
-  if (/(read|list|show|what are)\s*(my\s*)?reminders/.test(clean)) {
+  // --- Reminders ---
+  if (/(read|list|show|what are)\s*(my\s*)?reminders|(रिमाइंडर बताओ|रिमाइंडर सांगा)/.test(clean)) {
     return {
       intent: 'list_reminders',
-      spokenResponse: 'Reading your active reminders.',
+      spokenResponse:
+        language === 'hi-IN'
+          ? 'आपके रिमाइंडर पढ़ रहा हूँ।'
+          : language === 'mr-IN'
+            ? 'तुमचे रिमाइंडर वाचत आहे.'
+            : 'Reading your active reminders.',
     };
   }
-  if (/(clear|delete|remove)\s*(all\s*)?reminders/.test(clean)) {
+  if (/(clear|delete|remove)\s*(all\s*)?reminders|(रिमाइंडर हटाओ|रिमाइंडर पुसा)/.test(clean)) {
     return {
       intent: 'clear_reminders',
-      spokenResponse: 'Clearing your reminders.',
+      spokenResponse:
+        language === 'hi-IN'
+          ? 'सभी रिमाइंडर हटा रहा हूँ।'
+          : language === 'mr-IN'
+            ? 'सर्व रिमाइंडर पुसत आहे.'
+            : 'Clearing your reminders.',
     };
   }
   const reminderInMatch = clean.match(
@@ -799,141 +1701,282 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
     /^(start|begin|enable|activate|open|turn on)\s*(smart\s*assist|camera|detection|assist|vision|live vision)?$/.test(
       clean,
     ) ||
-    /(कैमरा शुरू|कॅमेरा सुरू)/.test(clean)
+    /(कैमरा शुरू|कॅमेरा सुरू|स्मार्ट असिस्ट शुरू|स्मार्ट असिस्ट सुरू|शुरू करो|सुरू करा|चालू करो|चालू करा|shuru karo|suru kara)/.test(
+      clean,
+    )
   ) {
     return {
       intent: 'start',
-      spokenResponse: 'Starting Smart Assist live vision.',
+      spokenResponse: quickReply('start', language),
     };
   }
   if (
     /^(stop|pause|disable|turn off|close)\s*(smart\s*assist|camera|detection|assist|vision)$/.test(
       clean,
     ) ||
-    /(कैमरा बंद|कॅमेरा बंद)/.test(clean)
+    /(कैमरा बंद|कॅमेरा बंद|स्मार्ट असिस्ट बंद|स्मार्ट असिस्ट थांबवा|बंद करो|बंद करा|थांबवा|रुको|band karo|band kara|thambva)/.test(
+      clean,
+    )
   ) {
     return {
       intent: 'stop',
-      spokenResponse: 'Stopping Smart Assist live vision.',
+      spokenResponse: quickReply('stop', language),
     };
   }
-  if (/(precision scan|high accuracy scan|scan objects|detect objects|refine boxes)/.test(clean)) {
+  if (
+    /(precision scan|high accuracy scan|scan objects|detect objects|refine boxes|सटीक स्कैन|अचूक स्कॅन|वस्तू ओळखा|वस्तु पहचानो)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'precision_scan',
-      spokenResponse: 'Running precision object scan now.',
+      spokenResponse: quickReply('precision_scan', language),
     };
   }
 
   // --- Navigation Controls & Steps ---
-  if (/(stop|cancel|end)\s*(navigation|route|directions|walking)/.test(clean)) {
+  if (
+    /(stop|cancel|end)\s*(navigation|route|directions|walking)|(नेविगेशन बंद|नेव्हिगेशन थांबवा|रास्ता बंद)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'stop_navigation',
-      spokenResponse: 'Stopping walking navigation.',
+      spokenResponse: quickReply('stop_nav', language),
     };
   }
-  if (/(next step|next direction|next turn|what is next)/.test(clean)) {
+  if (/(next step|next direction|next turn|what is next|अगला कदम|पुढची पायरी|पुढील पायरी)/.test(clean)) {
     return {
       intent: 'next_step',
-      spokenResponse: 'Moving to the next walking step.',
+      spokenResponse: quickReply('next_step', language),
     };
   }
-  if (/(previous step|last step|go back a step|previous direction)/.test(clean)) {
+  if (/(previous step|last step|go back a step|previous direction|पिछला कदम|मागील पायरी)/.test(clean)) {
     return {
       intent: 'previous_step',
-      spokenResponse: 'Going back to the previous walking step.',
+      spokenResponse: quickReply('prev_step', language),
     };
   }
-  if (/(repeat step|current step|current direction|read step)/.test(clean)) {
+  if (/(repeat step|current step|current direction|read step|पायरी पुन्हा सांगा|कदम दोहराओ)/.test(clean)) {
     return {
       intent: 'repeat_step',
-      spokenResponse: 'Repeating the current walking step.',
+      spokenResponse: quickReply('repeat_step', language),
     };
   }
-  if (/(where am i|my location|current location|gps location|मेरा लोकेशन|माझे लोकेशन)/.test(clean)) {
+  if (
+    /(where am i|my location|current location|gps location|मेरा लोकेशन|मैं कहाँ हूँ|मैं कहां हूं|मी कुठे आहे|माझे लोकेशन|mi kuthe aahe|main kahan hoon)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'where_am_i',
-      spokenResponse: 'Checking your current GPS location.',
+      spokenResponse: quickReply('where_am_i', language),
+    };
+  }
+
+  // --- Document / Product Reader, Visual Q&A, Object Finder, Lighting & Daily Utilities ---
+  if (
+    /(read|scan|check).*(document|page|letter|menu|receipt|bill|food|product|package|packaging|ingredients|allergen|nutrition|best before)/.test(
+      clean,
+    ) ||
+    /(दस्तावेज़ पढ़ो|कागदपत्र वाचा|मेनू पढ़ो|मेनू वाचा|बिल पढ़ो|बिल वाचा|प्रोडक्ट स्कैन|उत्पाद पढ़ो)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'read_document',
+      spokenResponse: quickReply('read_document', language),
+    };
+  }
+  if (
+    /(stop finding|cancel finder|stop object finder|found it|clear target|खोजना बंद|शोधणे थांबवा|सापडले|मिल गया)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'stop_find_object',
+      spokenResponse: quickReply('stop_finder', language),
+    };
+  }
+  const askCameraMatch = clean.match(
+    /^(?:ask camera|ask vision|ask smart assist|check if|tell me if|कैमरे से पूछो|कॅमेराला विचार)\s+(.+)/,
+  );
+  if (askCameraMatch && askCameraMatch[1]) {
+    const question = askCameraMatch[1].trim();
+    return {
+      intent: 'ask_vision',
+      visualQuestion: question,
+      spokenResponse: quickReply('ask_vision', language),
+    };
+  }
+  if (
+    /(check lighting|light level|ambient light|how bright|is it dark|is the light on|are the lights on|lights on|रोशनी कितनी|लाइट चालू|अंधेरा है|प्रकाश किती|दिवा चालू|अंधार आहे)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'check_lighting',
+      spokenResponse: quickReply('check_lighting', language),
+    };
+  }
+  if (
+    /(turn on|enable|open|start)\s*(screen\s*light|screen\s*torch|flashlight|torch|टॉर्च|फ्लैशलाइट)/.test(
+      clean,
+    ) ||
+    /^(flashlight|torch|screen torch|screen light)\s*(on|चालू|सुरू)?$/.test(clean)
+  ) {
+    return {
+      intent: 'toggle_screen_torch',
+      direction: 'on',
+      spokenResponse: quickReply('torch_on', language),
+    };
+  }
+  if (
+    /(turn off|disable|close|stop)\s*(screen\s*light|screen\s*torch|flashlight|torch|टॉर्च|फ्लैशलाइट)/.test(
+      clean,
+    ) ||
+    /^(flashlight|torch|screen torch|screen light)\s*(off|बंद)$/.test(clean)
+  ) {
+    return {
+      intent: 'toggle_screen_torch',
+      direction: 'off',
+      spokenResponse: quickReply('torch_off', language),
+    };
+  }
+  if (
+    /(what time|current time|tell me the time|what('?s| is) today('?s)? date|what day is it|कितने बजे|समय क्या है|आज की तारीख|किती वाजले|वेळ काय|आजची तारीख)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'tell_time',
+      spokenResponse: quickReply('tell_time', language),
+    };
+  }
+  if (
+    /(battery level|check battery|how much battery|battery percentage|battery status|बैटरी कितनी|बैटरी स्टेटस|बॅटरी किती)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'check_battery',
+      spokenResponse: quickReply('check_battery', language),
+    };
+  }
+  if (
+    /(daily briefing|status briefing|quick briefing|status report|give me a briefing|डेली ब्रीफिंग|संपूर्ण माहिती)/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'daily_briefing',
+      spokenResponse: quickReply('daily_briefing', language),
     };
   }
 
   // --- Specialized Recognition: Medicine, Currency, OCR ---
   if (
-    /(medicine|tablet|pill|capsule|prescription|expiry|drug|दवा|औषध)/.test(clean)
+    /(medicine|tablet|pill|capsule|prescription|expiry|drug|दवा|दवाई|गोली|औषध|गोळी|aushadh|dava)/.test(
+      clean,
+    )
   ) {
     return {
       intent: 'identify_medicine',
-      spokenResponse: 'Scanning medicine label now.',
+      spokenResponse: quickReply('medicine', language),
     };
   }
   if (
-    /(currency|money|rupee|rupees|cash|banknote|count notes|which note|how much money|पैसे|नोट|रुपये)/.test(
+    /(currency|money|rupee|rupees|cash|banknote|count notes|which note|how much money|पैसे|नोट|रुपये|रुपए|चलन|paise)/.test(
       clean,
     )
   ) {
     return {
       intent: 'identify_currency',
-      spokenResponse: 'Identifying currency notes now.',
+      spokenResponse: quickReply('currency', language),
     };
   }
   if (
     /(read|what does).*(sign|signboard|text|board|bus|label|notice|poster)/.test(clean) ||
-    /^(read text|scan text|ocr|बोर्ड पढ़ो|मजकूर वाचा)$/.test(clean)
+    /^(read text|scan text|ocr)$/.test(clean) ||
+    /(बोर्ड पढ़ो|लिखावट पढ़ो|टेक्स्ट पढ़ो|मजकूर वाचा|फलक वाचा|पाटी वाचा|बोर्ड वाचा|majkur vacha|board padho)/.test(
+      clean,
+    )
   ) {
     return {
       intent: 'read_sign',
-      spokenResponse: 'Reading visible text and signboards.',
+      spokenResponse: quickReply('read_sign', language),
     };
   }
 
   // --- Scene Understanding & Directional Checks ---
   if (
-    /(describe|what('?s| is) around|my surroundings|full scene|describe scene|आसपास क्या है|आजूबाजूला काय आहे)/.test(
+    /(describe|what('?s| is) around|my surroundings|full scene|describe scene|आसपास क्या है|आसपास बताओ|दृश्य बताओ|आजूबाजूला काय आहे|आजूबाजूचे सांगा|दृश्य सांगा|aajubajula kay aahe|aaspas batao|aaspas kya hai)/.test(
       clean,
     )
   ) {
     return {
       intent: 'describe_scene',
-      spokenResponse: 'Analyzing your surroundings now.',
+      spokenResponse: quickReply('describe_scene', language),
     };
   }
-  if (/(what('?s| is) in front|ahead of me|in front of me|सामने क्या है|समोर काय आहे)/.test(clean)) {
+  if (
+    /(what('?s| is) in front|ahead of me|in front of me|सामने क्या है|समोर काय आहे|samor kay aahe|samne kya hai)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'check_front',
-      spokenResponse: 'Checking what is in front of you.',
+      spokenResponse: quickReply('check_front', language),
     };
   }
-  if (/(what('?s| is) on my left|to my left|left side|बाईं ओर|डाव्या बाजूला)/.test(clean)) {
+  if (
+    /(what('?s| is) on my left|to my left|left side|बाईं ओर|बाएं क्या है|डाव्या बाजूला|डावीकडे काय आहे|davikade kay aahe)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'check_left',
-      spokenResponse: 'Checking your left side.',
+      spokenResponse: quickReply('check_left', language),
     };
   }
-  if (/(what('?s| is) on my right|to my right|right side|दाईं ओर|उजव्या बाजूला)/.test(clean)) {
+  if (
+    /(what('?s| is) on my right|to my right|right side|दाईं ओर|दाएं क्या है|उजव्या बाजूला|उजवीकडे काय आहे|ujvikade kay aahe)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'check_right',
-      spokenResponse: 'Checking your right side.',
+      spokenResponse: quickReply('check_right', language),
     };
   }
-  if (/(identify|describe|who is).*(person|people|someone)/.test(clean)) {
+  if (
+    /(identify|describe|who is).*(person|people|someone)|(सामने कौन है|समोर कोण आहे|व्यक्ती ओळखा)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'identify_person',
-      spokenResponse: 'Checking for people in view.',
+      spokenResponse: quickReply('identify_person', language),
     };
   }
   if (/(describe|what is).*(object|this|thing)/.test(clean)) {
     return {
       intent: 'describe_object',
-      spokenResponse: 'Inspecting the main object ahead.',
+      spokenResponse: quickReply('check_front', language),
     };
   }
-  if (/(repeat|say again|last (message|instruction|alert)|दोहराओ|पुन्हा सांगा)/.test(clean)) {
+  if (
+    /(repeat|say again|last (message|instruction|alert)|दोहराओ|फिर से बोलो|फिर से बताओ|पुन्हा सांगा|परत सांगा|punha sanga|dohrao)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'repeat_last',
-      spokenResponse: 'Repeating the last announcement.',
+      spokenResponse: quickReply('repeat_last', language),
     };
   }
 
-  // --- Processing Mode, Language & Accessibility Controls ---
+  // --- Processing Mode & Accessibility Controls ---
   if (/(hybrid mode|cloud mode|enable hybrid|online mode)/.test(clean)) {
     return {
       intent: 'set_processing_mode',
@@ -948,116 +1991,56 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
       spokenResponse: 'Switched to privacy-first Edge Local offline mode.',
     };
   }
-  if (/(switch|change|set|speak|talk|use).*(hindi|हिंदी)|हिंदी बोलो/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'hi-IN',
-      spokenResponse: 'भाषा हिंदी में बदल गई है।',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(marathi|मराठी)|मराठीत बोला/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'mr-IN',
-      spokenResponse: 'भाषा मराठीमध्ये बदलली आहे.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(tamil|தமிழ்)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'ta-IN',
-      spokenResponse: 'மொழி தமிழுக்கு மாற்றப்பட்டது.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(telugu|తెలుగు)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'te-IN',
-      spokenResponse: 'భాష తెలుగులోకి మార్చబడింది.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(kannada|ಕನ್ನಡ)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'kn-IN',
-      spokenResponse: 'ಭಾಷೆಯನ್ನು ಕನ್ನಡಕ್ಕೆ ಬದಲಾಯಿಸಲಾಗಿದೆ.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(gujarati|ગુજરાતી)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'gu-IN',
-      spokenResponse: 'ભાષા ગુજરાતીમાં બદલાઈ ગઈ છે.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use).*(bengali|bangla|বাংলা)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'bn-IN',
-      spokenResponse: 'ভাষা বাংলায় পরিবর্তন করা হয়েছে।',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use|cambiar).*(spanish|español|espanol)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'es-ES',
-      spokenResponse: 'Idioma cambiado a español.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use|passer).*(french|français|francais)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'fr-FR',
-      spokenResponse: 'Langue changée en français.',
-    };
-  }
-  if (/(switch|change|set|speak|talk|use|cambiar|passer).*(english|inglés|anglais)/.test(clean)) {
-    return {
-      intent: 'set_language',
-      language: 'en-IN',
-      spokenResponse: 'Language switched to English.',
-    };
-  }
-  if (/(speak faster|faster voice|increase speed|speed up)/.test(clean)) {
+  if (/(speak faster|faster voice|increase speed|speed up|तेज बोलो|तेज़ बोलो|वेगाने बोला|जलद बोला)/.test(clean)) {
     return {
       intent: 'set_speech_rate',
       direction: 'up',
-      spokenResponse: 'Increasing speech speed.',
+      spokenResponse: quickReply('faster', language),
     };
   }
-  if (/(speak slower|slower voice|decrease speed|slow down)/.test(clean)) {
+  if (/(speak slower|slower voice|decrease speed|slow down|धीरे बोलो|हळू बोला|सावकाश बोला)/.test(clean)) {
     return {
       intent: 'set_speech_rate',
       direction: 'down',
-      spokenResponse: 'Slowing down speech speed.',
+      spokenResponse: quickReply('slower', language),
     };
   }
-  if (/(volume up|louder|increase volume)/.test(clean)) {
+  if (/(volume up|louder|increase volume|आवाज़ बढ़ाओ|आवाज बढ़ाओ|आवाज वाढवा)/.test(clean)) {
     return {
       intent: 'set_volume',
       direction: 'up',
-      spokenResponse: 'Increasing voice volume.',
+      spokenResponse: quickReply('vol_up', language),
     };
   }
-  if (/(volume down|quieter|decrease volume|softer)/.test(clean)) {
+  if (/(volume down|quieter|decrease volume|softer|आवाज़ कम करो|आवाज कम करो|आवाज कमी करा)/.test(clean)) {
     return {
       intent: 'set_volume',
       direction: 'down',
-      spokenResponse: 'Lowering voice volume.',
+      spokenResponse: quickReply('vol_down', language),
     };
   }
-  if (/(mute voice|voice off|quiet mode|silence voice)/.test(clean)) {
+  if (/(mute voice|voice off|quiet mode|silence voice|आवाज़ बंद|आवाज बंद)/.test(clean)) {
     return {
       intent: 'toggle_voice',
       direction: 'off',
-      spokenResponse: 'Voice output muted.',
+      spokenResponse:
+        language === 'hi-IN'
+          ? 'आवाज़ बंद की जा रही है।'
+          : language === 'mr-IN'
+            ? 'आवाज बंद करत आहे.'
+            : 'Voice output muted.',
     };
   }
-  if (/(unmute voice|voice on|enable voice)/.test(clean)) {
+  if (/(unmute voice|voice on|enable voice|आवाज़ चालू|आवाज सुरू)/.test(clean)) {
     return {
       intent: 'toggle_voice',
       direction: 'on',
-      spokenResponse: 'Voice guidance is now enabled.',
+      spokenResponse:
+        language === 'hi-IN'
+          ? 'आवाज़ मार्गदर्शन चालू हो गया है।'
+          : language === 'mr-IN'
+            ? 'आवाज मार्गदर्शन सुरू झाले आहे.'
+            : 'Voice guidance is now enabled.',
     };
   }
   if (/(enable|turn on)\s*(spatial audio|3d audio|binaural)/.test(clean)) {
@@ -1116,19 +2099,46 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
       spokenResponse: 'Continuous voice listening paused.',
     };
   }
-  if (/(^help$|voice commands|what can i say|list commands|command list)/.test(clean)) {
+  if (/(enable|turn on|start)\s*(landmark|transit|station)\s*(alerts|announcements|updates)?/.test(clean)) {
+    return {
+      intent: 'toggle_landmark_alerts',
+      direction: 'on',
+      spokenResponse: quickReply('landmark_alerts_on', language),
+    };
+  }
+  if (/(disable|turn off|stop|pause|mute)\s*(landmark|transit|station)\s*(alerts|announcements|updates)?/.test(clean)) {
+    return {
+      intent: 'toggle_landmark_alerts',
+      direction: 'off',
+      spokenResponse: quickReply('landmark_alerts_off', language),
+    };
+  }
+  if (
+    /(nearby\s*(landmarks?|transit|stations?|bus stops?|metro|stops?)|what\s*(landmarks?|transit|stations?)\s*(are\s*)?(near|nearby|around)|announce\s*(nearby\s*)?(landmarks?|transit|stations?)|आसपास के (लैंडमार्क|स्टेशन|बस स्टॉप)|जवळचे (लँडमार्क|स्टेशन|बस स्टॉप))/.test(
+      clean,
+    )
+  ) {
+    return {
+      intent: 'announce_nearby_pois',
+      spokenResponse: quickReply('nearby_pois', language),
+    };
+  }
+  if (/(^help$|voice commands|what can i say|list commands|command list|मदद|सहायता|मदत|कमांड बताओ|कमांड सांगा)/.test(clean)) {
     return {
       intent: 'help',
-      spokenResponse:
-        'You can say: Start Smart Assist, Describe my surroundings, Read the signboard, Identify medicine, Identify currency, Find the nearest hospital, Remind me to take medicine in 10 minutes, Switch to Hindi or Marathi, or Emergency SOS.',
+      spokenResponse: quickReply('help', language),
     };
   }
 
   // --- Walking Navigation Destinations ---
-  if (/(go home|take me home|navigate home|directions home|walk home)/.test(clean)) {
+  if (
+    /(go home|take me home|navigate home|directions home|walk home|घर जाना है|घर ले चलो|घरी जायचे आहे|घरी घेऊन जा|ghari jayche aahe|ghar jana hai)/.test(
+      clean,
+    )
+  ) {
     return {
       intent: 'navigate_home',
-      spokenResponse: 'Starting walking navigation home.',
+      spokenResponse: quickReply('navigate_home', language),
     };
   }
 
@@ -1144,6 +2154,25 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
     };
   }
 
+  const findObjMatch = clean.match(
+    /(?:find|locate|look for|search for|where is|where are)\s+(?:my|the|a|an)\s+(.+)/,
+  );
+  if (findObjMatch && findObjMatch[1]) {
+    const targetObj = findObjMatch[1].trim();
+    if (
+      targetObj &&
+      !/^(home|nearest|closest|nearby|hospital|pharmacy|station|bus stop|atm|bank|restaurant|cafe|park|airport|metro)/.test(
+        targetObj,
+      )
+    ) {
+      return {
+        intent: 'find_object',
+        targetObject: targetObj,
+        spokenResponse: `Looking for ${targetObj} in the camera view.`,
+      };
+    }
+  }
+
   const navMatch = clean.match(
     /(?:navigate to|directions to|take me to|walk to|go to|i want to go to)\s+(.+)/,
   );
@@ -1152,7 +2181,7 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
     if (destination === 'home') {
       return {
         intent: 'navigate_home',
-        spokenResponse: 'Starting walking navigation home.',
+        spokenResponse: quickReply('navigate_home', language),
       };
     }
     return {
@@ -1167,9 +2196,9 @@ export function matchFastVoiceCommand(transcript: string): VoiceCommandResult | 
 
 export async function parseVoiceCommandWithGemini(
   transcript: string,
-  language?: SupportedLanguage,
+  language: SupportedLanguage = 'en-IN',
 ): Promise<VoiceCommandResult> {
-  const fastMatch = matchFastVoiceCommand(transcript);
+  const fastMatch = matchFastVoiceCommand(transcript, language);
   if (fastMatch) {
     return fastMatch;
   }
@@ -1183,6 +2212,15 @@ export async function parseVoiceCommandWithGemini(
     'check_left',
     'check_right',
     'read_sign',
+    'read_document',
+    'ask_vision',
+    'find_object',
+    'stop_find_object',
+    'check_lighting',
+    'toggle_screen_torch',
+    'tell_time',
+    'check_battery',
+    'daily_briefing',
     'identify_medicine',
     'identify_currency',
     'identify_person',
@@ -1196,6 +2234,8 @@ export async function parseVoiceCommandWithGemini(
     'previous_step',
     'repeat_step',
     'where_am_i',
+    'announce_nearby_pois',
+    'toggle_landmark_alerts',
     'trigger_sos',
     'add_reminder',
     'list_reminders',
@@ -1214,73 +2254,102 @@ export async function parseVoiceCommandWithGemini(
     'unknown',
   ];
 
-  const rawText = await generateJsonWithFallback({
-    contents: `User voice command: "${transcript.slice(0, 300)}"`,
-    systemInstruction: `Classify a visually impaired user's spoken command (in any supported language: English, Hindi, Marathi, Tamil, Telugu, Kannada, Gujarati, Bengali, Spanish, or French) for Smart Assist into one of these intents: ${validIntents.join(', ')}.
+  let rawText: string;
+  try {
+    rawText = await generateJsonWithFallback({
+      contents: `User voice command: "${transcript.slice(0, 300)}"`,
+      systemInstruction: `Classify a visually impaired user's spoken command (in ANY language: English, Hindi, Marathi, Tamil, Telugu, Kannada, Gujarati, Bengali, Malayalam, Punjabi, Urdu, Spanish, French, German, Arabic — including native script or Romanized transliteration) for Smart Assist into one of these intents: ${validIntents.join(', ')}.
 ${languageDirective(language)}
 Field rules:
 - navigate_destination: set destination to place name or address.
 - find_nearest: set searchQuery to place type (e.g., "hospital", "pharmacy", "bus stop").
+- find_object: when the user wants to find a physical everyday object in the camera view (e.g., keys, bottle, phone, chair, bag, glasses, door); set targetObject to the short English object name (e.g., "bottle", "cell phone", "chair", "keys", "backpack").
+- stop_find_object: stop looking for the target object.
+- read_document: read a full page, letter, receipt, menu, or packaged food product label including expiry/allergens.
+- ask_vision: when the user asks any specific visual question about what the camera sees (e.g., "is the door open?", "is the stove on?", "how many chairs are there?"); set visualQuestion to their question.
+- check_lighting: check how bright or dark the room is / if lights are on.
+- toggle_screen_torch: set direction to on or off to toggle the screen light/flashlight.
+- tell_time / check_battery / daily_briefing: on-device time, date, battery, or daily status briefing.
 - open_tab: set tab to one of vision, navigation, safety, history, settings.
 - set_processing_mode: set processingMode to hybrid or edge_only.
-- set_language: set language to one of en-IN, hi-IN, mr-IN, ta-IN, te-IN, kn-IN, gu-IN, bn-IN, es-ES, fr-FR.
+- set_language: set language to one of en-IN, hi-IN, mr-IN, ta-IN, te-IN, kn-IN, gu-IN, bn-IN, ml-IN, pa-IN, ur-IN, es-ES, fr-FR, de-DE, ar-SA.
 - add_reminder: set reminderTitle and optional reminderMinutes (integer).
 - set_speech_rate / set_volume: set direction to up or down.
-- toggle_voice / toggle_spatial_audio / toggle_haptics / toggle_continuous_listening: set direction to on or off.
+- toggle_voice / toggle_spatial_audio / toggle_haptics / toggle_continuous_listening / toggle_landmark_alerts: set direction to on or off.
+- announce_nearby_pois: when the user asks what landmarks, bus stops, metro, or transit stations are nearby during walking navigation.
 - toggle_theme: set direction to dark or light.
-- unknown: give a brief helpful spokenResponse listing 2-3 example commands.`,
-    responseSchema: {
-      type: Type.OBJECT,
-      properties: {
-        intent: { type: Type.STRING, enum: validIntents },
-        spokenResponse: { type: Type.STRING },
-        destination: { type: Type.STRING, nullable: true },
-        searchQuery: { type: Type.STRING, nullable: true },
-        tab: {
-          type: Type.STRING,
-          enum: ['vision', 'navigation', 'safety', 'history', 'settings'],
-          nullable: true,
+- unknown: give a brief helpful spokenResponse in the target language listing 2-3 example commands.`,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          intent: { type: Type.STRING, enum: validIntents },
+          spokenResponse: { type: Type.STRING },
+          destination: { type: Type.STRING, nullable: true },
+          searchQuery: { type: Type.STRING, nullable: true },
+          targetObject: { type: Type.STRING, nullable: true },
+          visualQuestion: { type: Type.STRING, nullable: true },
+          tab: {
+            type: Type.STRING,
+            enum: ['vision', 'navigation', 'safety', 'history', 'settings'],
+            nullable: true,
+          },
+          processingMode: {
+            type: Type.STRING,
+            enum: ['hybrid', 'edge_only'],
+            nullable: true,
+          },
+          language: {
+            type: Type.STRING,
+            enum: [
+              'en-IN',
+              'hi-IN',
+              'mr-IN',
+              'ta-IN',
+              'te-IN',
+              'kn-IN',
+              'gu-IN',
+              'bn-IN',
+              'ml-IN',
+              'pa-IN',
+              'ur-IN',
+              'es-ES',
+              'fr-FR',
+              'de-DE',
+              'ar-SA',
+            ],
+            nullable: true,
+          },
+          reminderTitle: { type: Type.STRING, nullable: true },
+          reminderMinutes: { type: Type.INTEGER, nullable: true },
+          direction: {
+            type: Type.STRING,
+            enum: ['up', 'down', 'on', 'off', 'dark', 'light'],
+            nullable: true,
+          },
         },
-        processingMode: {
-          type: Type.STRING,
-          enum: ['hybrid', 'edge_only'],
-          nullable: true,
-        },
-        language: {
-          type: Type.STRING,
-          enum: [
-            'en-IN',
-            'hi-IN',
-            'mr-IN',
-            'ta-IN',
-            'te-IN',
-            'kn-IN',
-            'gu-IN',
-            'bn-IN',
-            'es-ES',
-            'fr-FR',
-          ],
-          nullable: true,
-        },
-        reminderTitle: { type: Type.STRING, nullable: true },
-        reminderMinutes: { type: Type.INTEGER, nullable: true },
-        direction: {
-          type: Type.STRING,
-          enum: ['up', 'down', 'on', 'off', 'dark', 'light'],
-          nullable: true,
-        },
+        required: ['intent', 'spokenResponse'],
       },
-      required: ['intent', 'spokenResponse'],
-    },
-  });
-  const parsed = JSON.parse(rawText) as VoiceCommandResult;
+    });
+  } catch (err) {
+    if (isQuotaExhaustedError(err)) {
+      return {
+        intent: 'unknown',
+        spokenResponse: quickReply('help', language),
+      };
+    }
+    throw err;
+  }
+  const parsed = parseModelJson<Partial<VoiceCommandResult>>(rawText, {});
   return {
     intent: parsed.intent || 'unknown',
     spokenResponse:
       parsed.spokenResponse ||
+      quickReply('help', language) ||
       'Sorry, I did not understand that command. Say "Help" to hear all voice commands.',
     destination: parsed.destination || undefined,
     searchQuery: parsed.searchQuery || undefined,
+    targetObject: parsed.targetObject || undefined,
+    visualQuestion: parsed.visualQuestion || undefined,
     tab: parsed.tab || undefined,
     processingMode: parsed.processingMode || undefined,
     language: parsed.language || undefined,

@@ -29,14 +29,20 @@ import {
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   analyzeSceneFrame,
+  answerVisualQuestionFromFrame,
   detectObjectsWithGemini,
   extractReadableTextFromFrame,
+  findSpecificObjectInFrame,
   identifyCurrencyFromFrame,
   identifyMedicineFromFrame,
+  isQuotaExhaustedError,
   parseGeminiHttpError,
   parseVoiceCommandWithGemini,
+  readDocumentOrProductFromFrame,
+  synthesizeSpeechWithGemini,
+  transcribeVoiceCommandAudio,
 } from './src/server/geminiVision.ts';
-import type { SupportedLanguage } from './src/types/smartAssist.ts';
+import type { AiVoicePersona, SupportedLanguage } from './src/types/smartAssist.ts';
 
 dotenv.config();
 
@@ -44,6 +50,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
+]);
+const ALLOWED_VOICE_NAMES = new Set<AiVoicePersona>([
+  'Kore',
+  'Puck',
+  'Charon',
+  'Fenrir',
+  'Zephyr',
+]);
 const ALLOWED_LANGUAGES = new Set<SupportedLanguage>([
   'en-IN',
   'hi-IN',
@@ -53,10 +73,15 @@ const ALLOWED_LANGUAGES = new Set<SupportedLanguage>([
   'kn-IN',
   'gu-IN',
   'bn-IN',
+  'ml-IN',
+  'pa-IN',
+  'ur-IN',
   'es-ES',
   'fr-FR',
+  'de-DE',
+  'ar-SA',
 ]);
-const MAX_BASE64_LENGTH = 5 * 1024 * 1024; // ~3.7MB image
+const MAX_BASE64_LENGTH = 5 * 1024 * 1024; // ~3.7MB payload
 
 interface RuntimeAssistStatus {
   active: boolean;
@@ -103,6 +128,20 @@ function validateImagePayload(body: unknown): {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => {
+      if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+        res.status(400).json({ error: 'Invalid JSON request payload.' });
+        return;
+      }
+      next(err);
+    },
+  );
 
   // --- Core Smart Assist Runtime Status Endpoints ---
   app.get('/api/status', (_req, res) => {
@@ -142,11 +181,15 @@ async function startServer() {
       );
       res.json(result);
     } catch (error) {
-      console.error('Cloud 2D object detection failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Unable to run cloud object detection right now.',
       );
+      if (isQuotaExhaustedError(error)) {
+        console.warn('Cloud 2D object detection rate-limited:', message);
+      } else {
+        console.warn('Cloud 2D object detection unavailable:', message);
+      }
       res.status(status).json({ error: message });
     }
   });
@@ -183,11 +226,11 @@ async function startServer() {
       });
       res.json(result);
     } catch (error) {
-      console.error('Scene description failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Unable to analyze camera scene right now.',
       );
+      console.warn('Scene description unavailable:', message);
       res.status(status).json({ error: message });
     }
   });
@@ -209,11 +252,11 @@ async function startServer() {
       );
       res.json(result);
     } catch (error) {
-      console.error('OCR extraction failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Unable to read text from the camera view.',
       );
+      console.warn('OCR extraction unavailable:', message);
       res.status(status).json({ error: message });
     }
   });
@@ -235,11 +278,11 @@ async function startServer() {
       );
       res.json(result);
     } catch (error) {
-      console.error('Medicine recognition failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Unable to identify medicine right now.',
       );
+      console.warn('Medicine recognition unavailable:', message);
       res.status(status).json({ error: message });
     }
   });
@@ -261,11 +304,107 @@ async function startServer() {
       );
       res.json(result);
     } catch (error) {
-      console.error('Currency recognition failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Unable to identify currency right now.',
       );
+      console.warn('Currency recognition unavailable:', message);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Full-Page Document, Menu, Receipt & Packaged Food/Product Reader ---
+  app.post('/api/read-document', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    const language = parseLanguage((req.body as Record<string, unknown>)['language']);
+    try {
+      const result = await readDocumentOrProductFromFrame(
+        validated.imageBase64,
+        validated.mimeType,
+        language,
+      );
+      res.json(result);
+    } catch (error) {
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to read document or product label right now.',
+      );
+      console.warn('Document reader unavailable:', message);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Ask Camera Anything (Visual Q&A) ---
+  app.post('/api/ask-vision', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const question =
+      typeof body['question'] === 'string' ? body['question'].trim() : '';
+    if (!question) {
+      res.status(400).json({ error: 'A visual question is required.' });
+      return;
+    }
+    const language = parseLanguage(body['language']);
+
+    try {
+      const result = await answerVisualQuestionFromFrame(
+        validated.imageBase64,
+        validated.mimeType,
+        question,
+        language,
+      );
+      res.json(result);
+    } catch (error) {
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to answer your visual question right now.',
+      );
+      console.warn('Visual Q&A unavailable:', message);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Dedicated Targeted 2D Object Finder Radar (small/everyday items + landmark hints) ---
+  app.post('/api/find-object', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const targetObject =
+      typeof body['targetObject'] === 'string' ? body['targetObject'].trim() : '';
+    if (!targetObject) {
+      res.status(400).json({ error: 'A target object name is required.' });
+      return;
+    }
+    const language = parseLanguage(body['language']);
+
+    try {
+      const result = await findSpecificObjectInFrame(
+        validated.imageBase64,
+        validated.mimeType,
+        targetObject,
+        language,
+      );
+      res.json(result);
+    } catch (error) {
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to search for that object right now.',
+      );
+      console.warn('Targeted object finder unavailable:', message);
       res.status(status).json({ error: message });
     }
   });
@@ -284,11 +423,79 @@ async function startServer() {
       const result = await parseVoiceCommandWithGemini(transcript, language);
       res.json(result);
     } catch (error) {
-      console.error('Voice command parsing failed:', error);
       const { status, message } = parseGeminiHttpError(
         error,
         'Could not process voice command right now.',
       );
+      console.warn('Voice command parsing unavailable:', message);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Multilingual Neural Text-to-Speech (Gemini 3.8 Flash Lite TTS) ---
+  app.post('/api/tts', async (req, res) => {
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text || text.length > 600) {
+      res.status(400).json({ error: 'Speech text between 1 and 600 characters is required.' });
+      return;
+    }
+    const language = parseLanguage(req.body?.language);
+    const rawVoice = req.body?.voiceName;
+    const voiceName: AiVoicePersona =
+      typeof rawVoice === 'string' && ALLOWED_VOICE_NAMES.has(rawVoice as AiVoicePersona)
+        ? (rawVoice as AiVoicePersona)
+        : 'Kore';
+
+    try {
+      const result = await synthesizeSpeechWithGemini({
+        text,
+        language,
+        voiceName,
+      });
+      res.json(result);
+    } catch (error) {
+      const { message } = parseGeminiHttpError(
+        error,
+        'Natural voice synthesis is temporarily unavailable.',
+      );
+      console.warn('Gemini TTS fallback to browser voice:', message);
+      res.json({
+        fallbackToBrowser: true,
+        retryAfterSec: 30,
+        reason: 'unavailable',
+      });
+    }
+  });
+
+  // --- Multilingual Audio Transcription (Gemini 3.5 Transcribe) ---
+  app.post('/api/transcribe', async (req, res) => {
+    const rawAudio = req.body?.audioBase64;
+    if (
+      typeof rawAudio !== 'string' ||
+      rawAudio.length < 32 ||
+      rawAudio.length > MAX_BASE64_LENGTH
+    ) {
+      res.status(400).json({ error: 'Valid audio recording data is required.' });
+      return;
+    }
+    const cleaned = rawAudio.includes(',') ? rawAudio.split(',')[1] ?? '' : rawAudio;
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.split(';')[0] ?? '' : '';
+    const mimeType = ALLOWED_AUDIO_MIMES.has(rawMime) ? rawMime : 'audio/webm';
+    const language = parseLanguage(req.body?.language);
+
+    try {
+      const result = await transcribeVoiceCommandAudio({
+        audioBase64: cleaned,
+        mimeType,
+        language,
+      });
+      res.json(result);
+    } catch (error) {
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to transcribe audio right now.',
+      );
+      console.warn('Audio transcription unavailable:', message);
       res.status(status).json({ error: message });
     }
   });

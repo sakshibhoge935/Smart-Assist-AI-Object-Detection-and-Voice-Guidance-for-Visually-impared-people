@@ -1,11 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Globe, Moon, RotateCcw, Save, Sun, Vibrate } from 'lucide-react';
+import {
+  Globe,
+  Landmark,
+  Mic,
+  Moon,
+  RotateCcw,
+  Save,
+  Sun,
+  TrainFront,
+  Vibrate,
+  Volume2,
+} from 'lucide-react';
 import type {
+  AiVoicePersona,
   HapticIntensity,
   HapticPatternId,
   HapticPreferences,
   SmartAssistSettings,
   SupportedLanguage,
+  VoiceEngineMode,
+  VoiceInputMode,
 } from '../types/smartAssist.ts';
 import {
   DEFAULT_HAPTIC_PREFERENCES,
@@ -14,7 +28,12 @@ import {
   HAPTIC_PRESETS,
 } from '../assistance/hapticEngine.ts';
 import {
+  AI_VOICE_PERSONAS,
+  type BrowserVoiceInfo,
+} from '../assistance/voiceEngine.ts';
+import {
   detectBrowserLanguage,
+  getLanguageOption,
   getTranslations,
   LANGUAGE_OPTIONS,
 } from '../i18n/translations.ts';
@@ -33,6 +52,15 @@ interface SettingsPanelProps {
     patternId: HapticPatternId,
     intensityOverride?: HapticIntensity,
   ) => number[];
+  browserVoices: BrowserVoiceInfo[];
+  hasNativeVoiceForLanguage: boolean;
+  speechRecognitionSupported: boolean;
+  aiMicSupported: boolean;
+  onPreviewVoice: (overrides?: {
+    voiceEngine?: VoiceEngineMode;
+    aiVoicePersona?: AiVoicePersona;
+    browserVoiceURI?: string;
+  }) => void;
 }
 
 const DISTANCE_PATTERN_ROWS: Array<{
@@ -105,19 +133,23 @@ const INTENSITY_OPTIONS: Array<{
 
 const VOICE_COMMAND_GROUPS: Array<{ title: string; items: Array<[string, string]> }> = [
   {
-    title: 'Vision & Object Detection',
+    title: 'Vision, Object Finder & Visual Q&A',
     items: [
       ['"Start Smart Assist" / "Stop Smart Assist"', 'Start or stop webcam detection & alerts'],
       ['"Precision scan"', 'Run high-accuracy Cloud + Edge 2D object scan'],
+      ['"Find my bottle / phone / keys / chair"', 'Highlight target object with directional sonar & guidance'],
+      ['"Stop finding" / "Found it"', 'Turn off the active Find My Object radar'],
+      ['"Ask camera is the door open?"', 'Ask any custom visual question about what is in view'],
       ['"Describe my surroundings"', 'Full scene, people, clothing, and hazard narration'],
       ['"What is in front / on my left / on my right?"', 'Check obstacles in a specific direction'],
       ['"Identify the person"', 'Describe visible people, clothing, and activities'],
     ],
   },
   {
-    title: 'Text, Medicine & Currency Recognition',
+    title: 'Documents, Products, Medicine & Currency',
     items: [
       ['"Read the signboard" / "Read text"', 'Read signs, shop names, room & bus numbers'],
+      ['"Read document" / "Read menu" / "Scan food label"', 'Read full pages, bills, menus, or food expiry & allergens'],
       ['"Identify medicine" / "Scan medicine"', 'Read medicine name, dosage, and expiry check'],
       ['"Identify currency" / "How much money is this"', 'Recognize banknotes/coins and total value'],
     ],
@@ -128,13 +160,18 @@ const VOICE_COMMAND_GROUPS: Array<{ title: string; items: Array<[string, string]
       ['"Navigate to <place>" / "I want to go home"', 'Plan walking directions with voice steps'],
       ['"Find the nearest hospital / pharmacy"', 'Locate closest landmark and route there'],
       ['"Next step" / "Previous step" / "Repeat step"', 'Control turn-by-turn steps hands-free'],
+      ['"What landmarks or transit are nearby?"', 'Announce nearby bus stops, stations, and landmarks'],
+      ['"Enable / disable landmark announcements"', 'Toggle automatic landmark and transit callouts'],
       ['"Where am I?"', 'Announce current GPS coordinates'],
       ['"Emergency SOS" / "I need help"', 'Trigger SOS alarm, vibration, and location share'],
     ],
   },
   {
-    title: 'Reminders, Language & App Controls',
+    title: 'Daily Utilities, Reminders & App Controls',
     items: [
+      ['"Check lighting" / "Are the lights on?"', 'Detect ambient room brightness offline from camera'],
+      ['"Turn on screen torch" / "Turn off screen torch"', 'Illuminate nearby labels or medicine strips'],
+      ['"What time is it?" / "Check battery" / "Daily briefing"', 'Instant spoken time, date, battery, and status report'],
       ['"Remind me to take medicine in 10 minutes"', 'Create a timed voice reminder'],
       ['"Read my reminders" / "Clear reminders"', 'Hear or clear active reminders'],
       ['"Open Navigation / Safety / History / Settings"', 'Switch between any Smart Assist screen'],
@@ -155,8 +192,10 @@ const KEYBOARD_SHORTCUTS = [
   ['P', 'Run Cloud Precision Object Scan'],
   ['D', 'Describe full surroundings'],
   ['T', 'Read visible signboard or text (OCR)'],
+  ['G', 'Read full Document, Menu, or Product label'],
   ['B', 'Identify Medicine label & expiry'],
   ['C', 'Identify Currency notes & total'],
+  ['L', 'Check ambient room lighting level'],
   ['R', 'Repeat last spoken message'],
   ['M', 'Toggle Voice Guidance On / Off'],
 ];
@@ -172,6 +211,11 @@ export function SettingsPanel({
   isAuthenticated,
   hapticsSupported,
   onTestHapticPattern,
+  browserVoices,
+  hasNativeVoiceForLanguage,
+  speechRecognitionSupported,
+  aiMicSupported,
+  onPreviewVoice,
 }: SettingsPanelProps) {
   const [draftHome, setDraftHome] = useState(homeAddress);
   const [savingHome, setSavingHome] = useState(false);
@@ -180,6 +224,14 @@ export function SettingsPanel({
   const [pulseLit, setPulseLit] = useState(false);
   const previewTimersRef = useRef<number[]>([]);
   const t = getTranslations(settings.language);
+  const activeLangOption = getLanguageOption(settings.language);
+  const langPrefix = settings.language.split('-')[0]?.toLowerCase() ?? 'en';
+  const matchingBrowserVoices = browserVoices.filter((v) =>
+    v.lang.toLowerCase().startsWith(langPrefix),
+  );
+  const otherBrowserVoices = browserVoices.filter(
+    (v) => !v.lang.toLowerCase().startsWith(langPrefix),
+  );
 
   const clearPreviewTimers = () => {
     for (const id of previewTimersRef.current) {
@@ -367,11 +419,11 @@ export function SettingsPanel({
             </button>
           </div>
 
-          {/* Adaptive 10-Language Selector with Auto-Detect */}
+          {/* Adaptive 15-Language Selector with Auto-Detect */}
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                {t.selectLanguageLabel}
+                {t.selectLanguageLabel} ({LANGUAGE_OPTIONS.length} languages)
               </p>
               <button
                 type="button"
@@ -404,7 +456,229 @@ export function SettingsPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+          {/* All Voice Types, AI Neural Personas, Device Voices & Multilingual Listening */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Volume2 className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Voice Types &amp; Multilingual Listening
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => onPreviewVoice()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
+              >
+                <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Test Voice ({activeLangOption.native})
+              </button>
+            </div>
+
+            {/* Speaking Engine Mode */}
+            <div className="space-y-2">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Voice Output Engine
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    [
+                      'auto',
+                      'Smart Auto',
+                      hasNativeVoiceForLanguage
+                        ? `Uses native ${activeLangOption.label} device voice + AI fallback`
+                        : `Auto-uses AI Natural voice for fluent ${activeLangOption.label}`,
+                    ],
+                    [
+                      'ai_natural',
+                      'AI Natural Voice',
+                      'Lifelike neural voices for Marathi, Hindi & all 15 languages',
+                    ],
+                    [
+                      'browser',
+                      'Device Voice Only',
+                      'Offline system speech synthesis from this device',
+                    ],
+                  ] as Array<[VoiceEngineMode, string, string]>
+                ).map(([modeId, title, desc]) => (
+                  <button
+                    key={modeId}
+                    type="button"
+                    onClick={() => {
+                      onChange({ ...settings, voiceEngine: modeId });
+                      onPreviewVoice({ voiceEngine: modeId });
+                    }}
+                    aria-pressed={settings.voiceEngine === modeId}
+                    className={`rounded-lg border p-2.5 text-left transition-colors cursor-pointer ${
+                      settings.voiceEngine === modeId
+                        ? 'border-blue-600 bg-blue-500/10 text-slate-900 dark:text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{title}</p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
+                      {desc}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* AI Natural Voice Personas (5 Styles) */}
+            {settings.voiceEngine !== 'browser' && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  AI Natural Voice Persona ({activeLangOption.native})
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {AI_VOICE_PERSONAS.map((persona) => {
+                    const isSelected = settings.aiVoicePersona === persona.id;
+                    return (
+                      <button
+                        key={persona.id}
+                        type="button"
+                        onClick={() => {
+                          onChange({ ...settings, aiVoicePersona: persona.id });
+                          onPreviewVoice({
+                            voiceEngine:
+                              settings.voiceEngine === 'auto' && hasNativeVoiceForLanguage
+                                ? 'ai_natural'
+                                : settings.voiceEngine,
+                            aiVoicePersona: persona.id,
+                          });
+                        }}
+                        aria-pressed={isSelected}
+                        className={`rounded-lg border p-2.5 text-left transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'border-blue-600 bg-blue-500/10 text-slate-900 dark:text-white'
+                            : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">{persona.label}</span>
+                          <span className="text-[10px] font-medium text-blue-700 dark:text-blue-300">
+                            {persona.styleTag}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
+                          {persona.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Device / Browser System Voice Picker */}
+            {settings.voiceEngine !== 'ai_natural' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="browser-voice-select"
+                    className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+                  >
+                    Device / Browser Voice
+                  </label>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {matchingBrowserVoices.length > 0
+                      ? `${matchingBrowserVoices.length} native ${activeLangOption.label} voice${matchingBrowserVoices.length === 1 ? '' : 's'} installed`
+                      : `No native ${activeLangOption.label} OS voice — Smart Auto uses AI voice`}
+                  </span>
+                </div>
+                <select
+                  id="browser-voice-select"
+                  value={settings.browserVoiceURI}
+                  onChange={(e) => {
+                    const uri = e.target.value;
+                    onChange({ ...settings, browserVoiceURI: uri });
+                    onPreviewVoice({
+                      voiceEngine: uri ? 'browser' : settings.voiceEngine,
+                      browserVoiceURI: uri,
+                    });
+                  }}
+                  className="w-full min-h-[38px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-900 dark:text-slate-100 cursor-pointer"
+                >
+                  <option value="">
+                    Auto-select best voice for {activeLangOption.native} ({activeLangOption.label})
+                  </option>
+                  {matchingBrowserVoices.length > 0 && (
+                    <optgroup label={`${activeLangOption.label} Voices on This Device`}>
+                      {matchingBrowserVoices.map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {otherBrowserVoices.length > 0 && (
+                    <optgroup label="All Other Installed Device Voices">
+                      {otherBrowserVoices.map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+            )}
+
+            {/* Multilingual Voice Listening Engine */}
+            <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-1.5">
+                <Mic className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Voice Listening Engine (Currently listening in {activeLangOption.native})
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {(
+                  [
+                    [
+                      'auto',
+                      'Smart Auto',
+                      'Instant browser mic in selected language + AI fallback if unsupported',
+                    ],
+                    [
+                      'browser',
+                      'Browser Instant',
+                      speechRecognitionSupported
+                        ? `Live Web Speech API tuned to ${activeLangOption.code}`
+                        : 'Not supported in this browser — use AI Mic',
+                    ],
+                    [
+                      'ai_mic',
+                      'AI Multilingual Mic',
+                      aiMicSupported
+                        ? 'High-accuracy Marathi, Hindi & all-language speech recognition'
+                        : 'Microphone recording unavailable in this browser',
+                    ],
+                  ] as Array<[VoiceInputMode, string, string]>
+                ).map(([modeId, title, desc]) => (
+                  <button
+                    key={modeId}
+                    type="button"
+                    onClick={() => onChange({ ...settings, voiceInputMode: modeId })}
+                    aria-pressed={settings.voiceInputMode === modeId}
+                    className={`rounded-lg border p-2.5 text-left transition-colors cursor-pointer ${
+                      settings.voiceInputMode === modeId
+                        ? 'border-blue-600 bg-blue-500/10 text-slate-900 dark:text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{title}</p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">
+                      {desc}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
             <div>
               <div className="flex items-center justify-between text-sm mb-1.5">
                 <label
@@ -426,6 +700,32 @@ export function SettingsPanel({
                 value={settings.speechRate}
                 onChange={(e) =>
                   onChange({ ...settings, speechRate: Number(e.target.value) })
+                }
+                className="w-full accent-blue-600 cursor-pointer"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-sm mb-1.5">
+                <label
+                  htmlFor="speech-pitch-range"
+                  className="font-medium text-slate-800 dark:text-slate-200"
+                >
+                  Voice Pitch
+                </label>
+                <span className="font-mono-tabular text-xs text-slate-600 dark:text-slate-400">
+                  {settings.speechPitch.toFixed(2)}
+                </span>
+              </div>
+              <input
+                id="speech-pitch-range"
+                type="range"
+                min={0.7}
+                max={1.4}
+                step={0.05}
+                value={settings.speechPitch}
+                onChange={(e) =>
+                  onChange({ ...settings, speechPitch: Number(e.target.value) })
                 }
                 className="w-full accent-blue-600 cursor-pointer"
               />
@@ -984,6 +1284,115 @@ export function SettingsPanel({
                 className="mt-1 h-5 w-5 accent-blue-600 rounded cursor-pointer"
               />
             </label>
+          </div>
+        </section>
+
+        {/* Walking Navigation: Nearby Landmarks & Public Transit Announcements */}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+          <div className="flex items-start gap-2.5">
+            <Landmark
+              className="h-5 w-5 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Walking Landmarks &amp; Public Transit Alerts
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                Automatically announces nearby bus stops, metro/train stations, parks, hospitals, and landmarks as you walk along a route.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-1">
+            <label className="flex items-start justify-between gap-4 cursor-pointer">
+              <div className="flex items-start gap-2.5">
+                <TrainFront
+                  className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Announce Public Transit Stations
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Calls out bus stops, bus stations, subway/metro stations, and train stations with direction and approximate distance.
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.announceNearbyTransit}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    announceNearbyTransit: e.target.checked,
+                  })
+                }
+                className="mt-1 h-5 w-5 accent-teal-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
+
+            <label className="flex items-start justify-between gap-4 cursor-pointer">
+              <div className="flex items-start gap-2.5">
+                <Landmark
+                  className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Announce Notable Landmarks
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Calls out parks, monuments, museums, libraries, hospitals, universities, and civic buildings along your route.
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.announceNearbyLandmarks}
+                onChange={(e) =>
+                  onChange({
+                    ...settings,
+                    announceNearbyLandmarks: e.target.checked,
+                  })
+                }
+                className="mt-1 h-5 w-5 accent-violet-600 rounded cursor-pointer shrink-0"
+              />
+            </label>
+          </div>
+
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
+              <span>Announcement Detection Radius</span>
+              <span className="font-mono-tabular text-slate-500 dark:text-slate-400">
+                ~{settings.nearbyAnnouncementRadiusMeters} m
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {[80, 120, 200].map((radius) => {
+                const selected = settings.nearbyAnnouncementRadiusMeters === radius;
+                return (
+                  <button
+                    key={radius}
+                    type="button"
+                    onClick={() =>
+                      onChange({
+                        ...settings,
+                        nearbyAnnouncementRadiusMeters: radius,
+                      })
+                    }
+                    className={`min-h-[40px] rounded-lg border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                      selected
+                        ? 'border-blue-600 bg-blue-600/10 text-blue-700 dark:border-blue-500 dark:text-blue-200'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900'
+                    }`}
+                  >
+                    {radius} m {radius === 80 ? '(Close)' : radius === 120 ? '(Balanced)' : '(Wide)'}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
       </div>

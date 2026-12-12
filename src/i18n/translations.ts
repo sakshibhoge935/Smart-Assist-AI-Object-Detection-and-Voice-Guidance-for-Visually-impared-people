@@ -10,6 +10,7 @@ export interface LanguageOption {
   native: string;
   shortLabel: string;
   switchedAnnouncement: string;
+  voiceSampleText: string;
 }
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
@@ -18,70 +19,120 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
     label: 'English',
     native: 'English',
     shortLabel: 'EN',
-    switchedAnnouncement: 'Language switched to English.',
+    switchedAnnouncement: 'Language switched to English. Listening and speaking in English.',
+    voiceSampleText: 'Hello, Smart Assist is ready to guide you and listen to your voice commands in English.',
   },
   {
     code: 'hi-IN',
     label: 'Hindi',
     native: 'हिंदी',
     shortLabel: 'हिं',
-    switchedAnnouncement: 'भाषा हिंदी में बदल गई है।',
+    switchedAnnouncement: 'भाषा हिंदी में बदल गई है। अब मैं हिंदी में सुनूँगा और बोलूँगा।',
+    voiceSampleText: 'नमस्ते, स्मार्ट असिस्ट हिंदी में मार्गदर्शन करने और आपके आदेश सुनने के लिए तैयार है।',
   },
   {
     code: 'mr-IN',
     label: 'Marathi',
     native: 'मराठी',
     shortLabel: 'मरा',
-    switchedAnnouncement: 'भाषा मराठीमध्ये बदलली आहे.',
+    switchedAnnouncement: 'भाषा मराठीमध्ये बदलली आहे. आता मी मराठीत ऐकेन आणि बोलेन.',
+    voiceSampleText: 'नमस्कार, स्मार्ट असिस्ट मराठीत मार्गदर्शन करण्यासाठी आणि तुमचे आदेश ऐकण्यासाठी तयार आहे.',
   },
   {
     code: 'ta-IN',
     label: 'Tamil',
     native: 'தமிழ்',
     shortLabel: 'தமி',
-    switchedAnnouncement: 'மொழி தமிழுக்கு மாற்றப்பட்டது.',
+    switchedAnnouncement: 'மொழி தமிழுக்கு மாற்றப்பட்டது. இப்போது தமிழில் கேட்டுப் பேசுவேன்.',
+    voiceSampleText: 'வணக்கம், ஸ்மார்ட் அசிஸ்ட் தமிழில் வழிகாட்டவும் உங்கள் கட்டளைகளைக் கேட்கவும் தயாராக உள்ளது.',
   },
   {
     code: 'te-IN',
     label: 'Telugu',
     native: 'తెలుగు',
     shortLabel: 'తెలు',
-    switchedAnnouncement: 'భాష తెలుగులోకి మార్చబడింది.',
+    switchedAnnouncement: 'భాష తెలుగులోకి మార్చబడింది. ఇప్పుడు తెలుగులో విని మాట్లాడుతాను.',
+    voiceSampleText: 'నమస్కారం, స్మార్ట్ అసిస్ట్ తెలుగులో మార్గదర్శనం చేయడానికి మరియు మీ ఆదేశాలు వినడానికి సిద్ధంగా ఉంది.',
   },
   {
     code: 'kn-IN',
     label: 'Kannada',
     native: 'ಕನ್ನಡ',
     shortLabel: 'ಕನ್ನ',
-    switchedAnnouncement: 'ಭಾಷೆಯನ್ನು ಕನ್ನಡಕ್ಕೆ ಬದಲಾಯಿಸಲಾಗಿದೆ.',
+    switchedAnnouncement: 'ಭಾಷೆಯನ್ನು ಕನ್ನಡಕ್ಕೆ ಬದಲಾಯಿಸಲಾಗಿದೆ. ಈಗ ಕನ್ನಡದಲ್ಲಿ ಕೇಳಿ ಮಾತನಾಡುತ್ತೇನೆ.',
+    voiceSampleText: 'ನಮಸ್ಕಾರ, ಸ್ಮಾರ್ಟ್ ಅಸಿಸ್ಟ್ ಕನ್ನಡದಲ್ಲಿ ಮಾರ್ಗದರ್ಶನ ನೀಡಲು ಮತ್ತು ನಿಮ್ಮ ಆಜ್ಞೆಗಳನ್ನು ಕೇಳಲು ಸಿದ್ಧವಾಗಿದೆ.',
   },
   {
     code: 'gu-IN',
     label: 'Gujarati',
     native: 'ગુજરાતી',
     shortLabel: 'ગુજ',
-    switchedAnnouncement: 'ભાષા ગુજરાતીમાં બદલાઈ ગઈ છે.',
+    switchedAnnouncement: 'ભાષા ગુજરાતીમાં બદલાઈ ગઈ છે. હવે હું ગુજરાતીમાં સાંભળીશ અને બોલીશ.',
+    voiceSampleText: 'નમસ્તે, સ્માર્ટ અસિસ્ટ ગુજરાતીમાં માર્ગદર્શન આપવા અને તમારા આદેશો સાંભળવા માટે તૈયાર છે.',
   },
   {
     code: 'bn-IN',
     label: 'Bengali',
     native: 'বাংলা',
     shortLabel: 'বাং',
-    switchedAnnouncement: 'ভাষা বাংলায় পরিবর্তন করা হয়েছে।',
+    switchedAnnouncement: 'ভাষা বাংলায় পরিবর্তন করা হয়েছে। এখন আমি বাংলায় শুনব এবং বলব।',
+    voiceSampleText: 'নমস্কার, স্মার্ট অ্যাসিস্ট বাংলায় পথ দেখাতে এবং আপনার নির্দেশ শুনতে প্রস্তুত।',
+  },
+  {
+    code: 'ml-IN',
+    label: 'Malayalam',
+    native: 'മലയാളം',
+    shortLabel: 'മല',
+    switchedAnnouncement: 'ഭാഷ മലയാളത്തിലേക്ക് മാറ്റി. ഇനി മലയാളത്തിൽ കേൾക്കുകയും സംസാരിക്കുകയും ചെയ്യും.',
+    voiceSampleText: 'നമസ്കാരം, സ്മാർട്ട് അസിസ്റ്റ് മലയാളത്തിൽ വഴികാട്ടാനും നിങ്ങളുടെ നിർദ്ദേശങ്ങൾ കേൾക്കാനും തയ്യാറാണ്.',
+  },
+  {
+    code: 'pa-IN',
+    label: 'Punjabi',
+    native: 'ਪੰਜਾਬੀ',
+    shortLabel: 'ਪੰ',
+    switchedAnnouncement: 'ਭਾਸ਼ਾ ਪੰਜਾਬੀ ਵਿੱਚ ਬਦਲ ਗਈ ਹੈ। ਹੁਣ ਮੈਂ ਪੰਜਾਬੀ ਵਿੱਚ ਸੁਣਾਂਗਾ ਅਤੇ ਬੋਲਾਂਗਾ।',
+    voiceSampleText: 'ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਸਮਾਰਟ ਅਸਿਸਟ ਪੰਜਾਬੀ ਵਿੱਚ ਮਾਰਗਦਰਸ਼ਨ ਕਰਨ ਅਤੇ ਤੁਹਾਡੇ ਹੁਕਮ ਸੁਣਨ ਲਈ ਤਿਆਰ ਹੈ।',
+  },
+  {
+    code: 'ur-IN',
+    label: 'Urdu',
+    native: 'اردو',
+    shortLabel: 'اردو',
+    switchedAnnouncement: 'زبان اردو میں تبدیل ہو گئی ہے۔ اب میں اردو میں سنوں گا اور بولوں گا۔',
+    voiceSampleText: 'السلام علیکم، اسمارٹ اسسٹ اردو میں رہنمائی کرنے اور آپ کے احکامات سننے کے لیے تیار ہے۔',
   },
   {
     code: 'es-ES',
     label: 'Spanish',
     native: 'Español',
     shortLabel: 'ES',
-    switchedAnnouncement: 'Idioma cambiado a español.',
+    switchedAnnouncement: 'Idioma cambiado a español. Escuchando y hablando en español.',
+    voiceSampleText: 'Hola, Smart Assist está listo para guiarte y escuchar tus comandos de voz en español.',
   },
   {
     code: 'fr-FR',
     label: 'French',
     native: 'Français',
     shortLabel: 'FR',
-    switchedAnnouncement: 'Langue changée en français.',
+    switchedAnnouncement: 'Langue changée en français. Écoute et parole en français.',
+    voiceSampleText: 'Bonjour, Smart Assist est prêt à vous guider et écouter vos commandes vocales en français.',
+  },
+  {
+    code: 'de-DE',
+    label: 'German',
+    native: 'Deutsch',
+    shortLabel: 'DE',
+    switchedAnnouncement: 'Sprache auf Deutsch umgestellt. Ich höre und spreche jetzt auf Deutsch.',
+    voiceSampleText: 'Hallo, Smart Assist ist bereit, dich auf Deutsch zu führen und deine Sprachbefehle zu hören.',
+  },
+  {
+    code: 'ar-SA',
+    label: 'Arabic',
+    native: 'العربية',
+    shortLabel: 'عربي',
+    switchedAnnouncement: 'تم تغيير اللغة إلى العربية. سأستمع وأتحدث الآن باللغة العربية.',
+    voiceSampleText: 'مرحباً، المساعد الذكي جاهز لإرشادك والاستماع إلى أوامرك الصوتية باللغة العربية.',
   },
 ];
 
@@ -109,8 +160,13 @@ export function detectBrowserLanguage(): SupportedLanguage {
     if (lower.startsWith('kn')) return 'kn-IN';
     if (lower.startsWith('gu')) return 'gu-IN';
     if (lower.startsWith('bn')) return 'bn-IN';
+    if (lower.startsWith('ml')) return 'ml-IN';
+    if (lower.startsWith('pa')) return 'pa-IN';
+    if (lower.startsWith('ur')) return 'ur-IN';
     if (lower.startsWith('es')) return 'es-ES';
     if (lower.startsWith('fr')) return 'fr-FR';
+    if (lower.startsWith('de')) return 'de-DE';
+    if (lower.startsWith('ar')) return 'ar-SA';
     if (lower.startsWith('en')) return 'en-IN';
   }
   return 'en-IN';
@@ -933,6 +989,150 @@ const TRANSLATIONS: Record<SupportedLanguage, UiTranslations> = {
     msgLeftPrefix: 'À votre gauche',
     msgRightPrefix: 'À votre droite',
   },
+  'ml-IN': {
+    ...EN,
+    navVision: 'ലൈവ് വിഷൻ',
+    navNavigation: 'നാവിഗേഷൻ',
+    navSafety: 'സുരക്ഷ & SOS',
+    navHistory: 'ചരിത്രം',
+    navSettings: 'ക്രമീകരണങ്ങൾ',
+    speakCommand: 'വോയ്സ് കമാൻഡ്',
+    listening: 'കേൾക്കുന്നു',
+    languageLabel: 'ഭാഷ',
+    autoDetectLanguage: 'ഓട്ടോ-ഡിറ്റക്ട്',
+    startSmartAssist: 'സ്മാർട്ട് അസിസ്റ്റ് തുടങ്ങുക',
+    startAssist: 'തുടങ്ങുക',
+    stopAssist: 'നിർത്തുക',
+    describeScene: 'ദൃശ്യം വിവരിക്കുക',
+    readText: 'എഴുത്ത് വായിക്കുക',
+    medicine: 'മരുന്ന്',
+    currency: 'പണം',
+    repeatLast: 'വീണ്ടും കേൾക്കുക',
+    voiceLanguageTitle: 'ശബ്ദം, ഭാഷ & പ്രവേശനക്ഷമത',
+    selectLanguageLabel: 'ആപ്പ് & ശബ്ദ ഭാഷ',
+    msgStarted: 'സ്മാർട്ട് അസിസ്റ്റ് ആരംഭിച്ചു. വസ്തു തിരിച്ചറിയൽ ലോഡ് ചെയ്യുന്നു.',
+    msgDetectionActive: 'വസ്തു തിരിച്ചറിയൽ സജീവമാണ്.',
+    msgStopped: 'സ്മാർട്ട് അസിസ്റ്റ് നിർത്തി.',
+    msgFrontPrefix: 'നിങ്ങളുടെ മുന്നിൽ',
+    msgLeftPrefix: 'നിങ്ങളുടെ ഇടതുവശത്ത്',
+    msgRightPrefix: 'നിങ്ങളുടെ വലതുവശത്ത്',
+  },
+  'pa-IN': {
+    ...EN,
+    navVision: 'ਲਾਈਵ ਵਿਜ਼ਨ',
+    navNavigation: 'ਨੇਵੀਗੇਸ਼ਨ',
+    navSafety: 'ਸੁਰੱਖਿਆ ਅਤੇ SOS',
+    navHistory: 'ਇਤਿਹਾਸ',
+    navSettings: 'ਸੈਟਿੰਗਾਂ',
+    speakCommand: 'ਵੌਇਸ ਕਮਾਂਡ',
+    listening: 'ਸੁਣ ਰਿਹਾ ਹੈ',
+    languageLabel: 'ਭਾਸ਼ਾ',
+    autoDetectLanguage: 'ਆਟੋ-ਡਿਟੈਕਟ',
+    startSmartAssist: 'ਸਮਾਰਟ ਅਸਿਸਟ ਸ਼ੁਰੂ ਕਰੋ',
+    startAssist: 'ਸ਼ੁਰੂ ਕਰੋ',
+    stopAssist: 'ਰੋਕੋ',
+    describeScene: 'ਦ੍ਰਿਸ਼ ਦੱਸੋ',
+    readText: 'ਲਿਖਤ ਪੜ੍ਹੋ',
+    medicine: 'ਦਵਾਈ',
+    currency: 'ਪੈਸੇ',
+    repeatLast: 'ਦੁਬਾਰਾ ਸੁਣੋ',
+    voiceLanguageTitle: 'ਆਵਾਜ਼, ਭਾਸ਼ਾ ਅਤੇ ਪਹੁੰਚਯੋਗਤਾ',
+    selectLanguageLabel: 'ਐਪ ਅਤੇ ਆਵਾਜ਼ ਦੀ ਭਾਸ਼ਾ',
+    msgStarted: 'ਸਮਾਰਟ ਅਸਿਸਟ ਸ਼ੁਰੂ ਹੋ ਗਿਆ ਹੈ। ਵਸਤੂ ਪਛਾਣ ਲੋਡ ਹੋ ਰਹੀ ਹੈ।',
+    msgDetectionActive: 'ਵਸਤੂ ਪਛਾਣ ਹੁਣ ਸਰਗਰਮ ਹੈ।',
+    msgStopped: 'ਸਮਾਰਟ ਅਸਿਸਟ ਬੰਦ ਕਰ ਦਿੱਤਾ ਗਿਆ ਹੈ।',
+    msgFrontPrefix: 'ਤੁਹਾਡੇ ਸਾਹਮਣੇ',
+    msgLeftPrefix: 'ਤੁਹਾਡੇ ਖੱਬੇ ਪਾਸੇ',
+    msgRightPrefix: 'ਤੁਹਾਡੇ ਸੱਜੇ ਪਾਸੇ',
+  },
+  'ur-IN': {
+    ...EN,
+    navVision: 'لائیو وژن',
+    navNavigation: 'نیویگیشن',
+    navSafety: 'حفاظت اور SOS',
+    navHistory: 'تاریخ',
+    navSettings: 'سیٹنگز',
+    speakCommand: 'وائس کمانڈ',
+    listening: 'سن رہا ہے',
+    languageLabel: 'زبان',
+    autoDetectLanguage: 'آٹو ڈیٹیکٹ',
+    startSmartAssist: 'اسمارٹ اسسٹ شروع کریں',
+    startAssist: 'شروع کریں',
+    stopAssist: 'روکیں',
+    describeScene: 'منظر بتائیں',
+    readText: 'تحریر پڑھیں',
+    medicine: 'دوا',
+    currency: 'کرنسی',
+    repeatLast: 'دوبارہ سنیں',
+    voiceLanguageTitle: 'آواز، زبان اور رسائی',
+    selectLanguageLabel: 'ایپ اور آواز کی زبان',
+    msgStarted: 'اسمارٹ اسسٹ شروع ہو گیا ہے۔ اشیاء کی شناخت لوڈ ہو رہی ہے۔',
+    msgDetectionActive: 'اشیاء کی شناخت فعال ہے۔',
+    msgStopped: 'اسمارٹ اسسٹ بند کر دیا گیا ہے۔',
+    msgFrontPrefix: 'آپ کے سامنے',
+    msgLeftPrefix: 'آپ کے بائیں جانب',
+    msgRightPrefix: 'آپ کے دائیں جانب',
+  },
+  'de-DE': {
+    ...EN,
+    navVision: 'Live-Ansicht',
+    navNavigation: 'Navigation',
+    navSafety: 'Sicherheit & SOS',
+    navHistory: 'Verlauf',
+    navSettings: 'Einstellungen',
+    speakCommand: 'Sprachbefehl',
+    listening: 'Hört zu',
+    handsFree: 'Freisprechen',
+    handsFreeOn: 'Freisprechen An',
+    languageLabel: 'Sprache',
+    autoDetectLanguage: 'Automatisch',
+    startSmartAssist: 'Smart Assist starten',
+    startAssist: 'Starten',
+    stopAssist: 'Stoppen',
+    voiceOn: 'Stimme An',
+    voiceOff: 'Stimme Aus',
+    describeScene: 'Szene beschreiben',
+    readText: 'Text lesen',
+    medicine: 'Medizin',
+    currency: 'Geld',
+    repeatLast: 'Wiederholen',
+    voiceLanguageTitle: 'Stimme, Sprache & Barrierefreiheit',
+    selectLanguageLabel: 'App- & Sprachauswahl',
+    msgStarted: 'Smart Assist gestartet. Objekterkennung wird geladen.',
+    msgDetectionActive: 'Objekterkennung ist aktiv.',
+    msgStopped: 'Smart Assist gestoppt.',
+    msgFrontPrefix: 'Vor dir',
+    msgLeftPrefix: 'Links von dir',
+    msgRightPrefix: 'Rechts von dir',
+  },
+  'ar-SA': {
+    ...EN,
+    navVision: 'الرؤية المباشرة',
+    navNavigation: 'الملاحة',
+    navSafety: 'الأمان و SOS',
+    navHistory: 'السجل',
+    navSettings: 'الإعدادات',
+    speakCommand: 'أمر صوتي',
+    listening: 'يستمع',
+    languageLabel: 'اللغة',
+    autoDetectLanguage: 'كشف تلقائي',
+    startSmartAssist: 'ابدأ المساعد الذكي',
+    startAssist: 'ابدأ',
+    stopAssist: 'إيقاف',
+    describeScene: 'وصف المشهد',
+    readText: 'قراءة النص',
+    medicine: 'دواء',
+    currency: 'عملة',
+    repeatLast: 'تكرار',
+    voiceLanguageTitle: 'الصوت واللغة وسهولة الوصول',
+    selectLanguageLabel: 'لغة التطبيق والصوت',
+    msgStarted: 'بدأ المساعد الذكي. جارٍ تحميل التعرف على الأشياء.',
+    msgDetectionActive: 'التعرف على الأشياء نشط الآن.',
+    msgStopped: 'تم إيقاف المساعد الذكي.',
+    msgFrontPrefix: 'أمامك',
+    msgLeftPrefix: 'على يسارك',
+    msgRightPrefix: 'على يمينك',
+  },
 };
 
 export function getTranslations(lang: SupportedLanguage): UiTranslations {
@@ -1225,6 +1425,11 @@ const DIRECTION_LABELS: Record<SupportedLanguage, Record<DirectionZone, string>>
   'bn-IN': { left: 'আপনার বাম দিকে', ahead: 'আপনার সামনে', right: 'আপনার ডান দিকে' },
   'es-ES': { left: 'a tu izquierda', ahead: 'frente a ti', right: 'a tu derecha' },
   'fr-FR': { left: 'à votre gauche', ahead: 'devant vous', right: 'à votre droite' },
+  'ml-IN': { left: 'നിങ്ങളുടെ ഇടതുവശത്ത്', ahead: 'നിങ്ങളുടെ മുന്നിൽ', right: 'നിങ്ങളുടെ വലതുവശത്ത്' },
+  'pa-IN': { left: 'ਤੁਹਾਡੇ ਖੱਬੇ ਪਾਸੇ', ahead: 'ਤੁਹਾਡੇ ਸਾਹਮਣੇ', right: 'ਤੁਹਾਡੇ ਸੱਜੇ ਪਾਸੇ' },
+  'ur-IN': { left: 'آپ کے بائیں جانب', ahead: 'آپ کے سامنے', right: 'آپ کے دائیں جانب' },
+  'de-DE': { left: 'links von dir', ahead: 'vor dir', right: 'rechts von dir' },
+  'ar-SA': { left: 'على يسارك', ahead: 'أمامك', right: 'على يمينك' },
 };
 
 const DIRECTION_SHORT: Record<SupportedLanguage, Record<DirectionZone, string>> = {
@@ -1236,8 +1441,13 @@ const DIRECTION_SHORT: Record<SupportedLanguage, Record<DirectionZone, string>> 
   'kn-IN': { left: 'ಎಡ', ahead: 'ಮುಂದೆ', right: 'ಬಲ' },
   'gu-IN': { left: 'ડાબે', ahead: 'સામે', right: 'જમણે' },
   'bn-IN': { left: 'বাম', ahead: 'সামনে', right: 'ডান' },
+  'ml-IN': { left: 'ഇടത്', ahead: 'മുന്നിൽ', right: 'വലത്' },
+  'pa-IN': { left: 'ਖੱਬੇ', ahead: 'ਸਾਹਮਣੇ', right: 'ਸੱਜੇ' },
+  'ur-IN': { left: 'بائیں', ahead: 'سامنے', right: 'دائیں' },
   'es-ES': { left: 'Izquierda', ahead: 'Frente', right: 'Derecha' },
   'fr-FR': { left: 'Gauche', ahead: 'Devant', right: 'Droite' },
+  'de-DE': { left: 'Links', ahead: 'Vorne', right: 'Rechts' },
+  'ar-SA': { left: 'يسار', ahead: 'أمام', right: 'يمين' },
 };
 
 export function translateDirectionPhrase(dir: DirectionZone, lang: SupportedLanguage): string {
@@ -1297,6 +1507,24 @@ const PROXIMITY_LABELS: Record<SupportedLanguage, Record<ProximityBand, string>>
     'Medium distance': 'মাঝারি দূরত্ব',
     Far: 'দূরে',
   },
+  'ml-IN': {
+    'Very near': 'വളരെ അടുത്ത്',
+    Near: 'അടുത്ത്',
+    'Medium distance': 'ഇടത്തരം ദൂരം',
+    Far: 'അകലെ',
+  },
+  'pa-IN': {
+    'Very near': 'ਬਹੁਤ ਨੇੜੇ',
+    Near: 'ਨੇੜੇ',
+    'Medium distance': 'ਦਰਮਿਆਨੀ ਦੂਰੀ',
+    Far: 'ਦੂਰ',
+  },
+  'ur-IN': {
+    'Very near': 'بہت قریب',
+    Near: 'قریب',
+    'Medium distance': 'درمیانہ فاصلہ',
+    Far: 'دور',
+  },
   'es-ES': {
     'Very near': 'Muy cerca',
     Near: 'Cerca',
@@ -1308,6 +1536,18 @@ const PROXIMITY_LABELS: Record<SupportedLanguage, Record<ProximityBand, string>>
     Near: 'Proche',
     'Medium distance': 'Distance moyenne',
     Far: 'Loin',
+  },
+  'de-DE': {
+    'Very near': 'Sehr nah',
+    Near: 'Nah',
+    'Medium distance': 'Mittlere Distanz',
+    Far: 'Weit',
+  },
+  'ar-SA': {
+    'Very near': 'قريب جداً',
+    Near: 'قريب',
+    'Medium distance': 'مسافة متوسطة',
+    Far: 'بعيد',
   },
 };
 
@@ -1509,6 +1749,101 @@ export function formatTrackerAlert(
         return approxMeters !== null
           ? `${obj} ${dir}, à environ ${approxMeters} mètres.`
           : `${obj} ${dir}.`;
+    }
+  }
+
+  if (lang === 'ml-IN') {
+    switch (kind) {
+      case 'critical_close':
+        return `മുന്നറിയിപ്പ്! ${dir} വളരെ അടുത്ത് ${obj} ഉണ്ട്.`;
+      case 'vehicle_approaching':
+        return `ശ്രദ്ധിക്കുക! ${dir} ${obj} അടുക്കുന്നു. നിന്നു ഗതാഗതം പരിശോധിക്കുക.`;
+      case 'traffic_light':
+        return 'മുന്നിൽ ട്രാഫിക് സിഗ്നൽ ഉണ്ട്. കടക്കുന്നതിന് മുമ്പ് നിർത്തി പരിശോധിക്കുക.';
+      case 'stairs_hazard':
+        return `ശ്രദ്ധിക്കുക! ${dir} ${obj} ഉണ്ട്. സൂക്ഷിച്ചു നടക്കുക.`;
+      case 'obstacle_slow':
+        return `ദയവായി പതുക്കെ നടക്കുക. ${dir} ${obj} ഉണ്ട്.`;
+      case 'object_detected':
+        return approxMeters !== null
+          ? `${dir} ഏകദേശം ${approxMeters} മീറ്റർ അകലെ ${obj} ഉണ്ട്.`
+          : `${dir} ${obj} ഉണ്ട്.`;
+    }
+  }
+
+  if (lang === 'pa-IN') {
+    switch (kind) {
+      case 'critical_close':
+        return `ਚੇਤਾਵਨੀ! ${dir} ਬਹੁਤ ਨੇੜੇ ${obj} ਹੈ।`;
+      case 'vehicle_approaching':
+        return `ਸਾਵਧਾਨ! ${dir} ਤੋਂ ${obj} ਨੇੜੇ ਆ ਰਿਹਾ ਹੈ। ਰੁਕੋ ਅਤੇ ਟ੍ਰੈਫਿਕ ਦੇਖੋ।`;
+      case 'traffic_light':
+        return 'ਅੱਗੇ ਟ੍ਰੈਫਿਕ ਲਾਈਟ ਹੈ। ਪਾਰ ਕਰਨ ਤੋਂ ਪਹਿਲਾਂ ਰੁਕੋ ਅਤੇ ਟ੍ਰੈਫਿਕ ਦੇਖੋ।';
+      case 'stairs_hazard':
+        return `ਸਾਵਧਾਨ! ${dir} ${obj} ਹੈ। ਧਿਆਨ ਨਾਲ ਚੱਲੋ।`;
+      case 'obstacle_slow':
+        return `ਕਿਰਪਾ ਕਰਕੇ ਹੌਲੀ ਚੱਲੋ। ${dir} ${obj} ਹੈ।`;
+      case 'object_detected':
+        return approxMeters !== null
+          ? `${dir} ਲਗਭਗ ${approxMeters} ਮੀਟਰ ਦੂਰ ${obj} ਹੈ।`
+          : `${dir} ${obj} ਹੈ।`;
+    }
+  }
+
+  if (lang === 'ur-IN') {
+    switch (kind) {
+      case 'critical_close':
+        return `خبردار! ${dir} بہت قریب ${obj} ہے۔`;
+      case 'vehicle_approaching':
+        return `احتیاط! ${dir} سے ${obj} قریب آ رہا ہے۔ رکیں اور ٹریفک دیکھیں۔`;
+      case 'traffic_light':
+        return 'آگے ٹریفک سگنل ہے۔ پار کرنے سے پہلے رکیں اور ٹریفک دیکھیں۔';
+      case 'stairs_hazard':
+        return `احتیاط! ${dir} ${obj} ہے۔ سنبھل کر چلیں۔`;
+      case 'obstacle_slow':
+        return `براہ کرم آہستہ چلیں۔ ${dir} ${obj} ہے۔`;
+      case 'object_detected':
+        return approxMeters !== null
+          ? `${dir} تقریباً ${approxMeters} میٹر دور ${obj} ہے۔`
+          : `${dir} ${obj} ہے۔`;
+    }
+  }
+
+  if (lang === 'de-DE') {
+    switch (kind) {
+      case 'critical_close':
+        return `Warnung! ${obj} ist sehr nah ${dir}.`;
+      case 'vehicle_approaching':
+        return `Achtung! ${obj} nähert sich ${dir}. Bitte anhalten und den Verkehr prüfen.`;
+      case 'traffic_light':
+        return 'Vor dir ist eine Ampel. Halte an und prüfe den Verkehr vor dem Überqueren.';
+      case 'stairs_hazard':
+        return `Achtung! ${obj} ${dir} erkannt. Bitte vorsichtig gehen.`;
+      case 'obstacle_slow':
+        return `Bitte langsamer gehen. ${obj} ist ${dir}.`;
+      case 'object_detected':
+        return approxMeters !== null
+          ? `${obj} ${dir}, etwa ${approxMeters} Meter entfernt.`
+          : `${obj} ${dir}.`;
+    }
+  }
+
+  if (lang === 'ar-SA') {
+    switch (kind) {
+      case 'critical_close':
+        return `تحذير! يوجد ${obj} قريب جداً ${dir}.`;
+      case 'vehicle_approaching':
+        return `انتبه! يقترب ${obj} ${dir}. توقف وتحقق من حركة المرور.`;
+      case 'traffic_light':
+        return 'توجد إشارة مرور أمامك. توقف وتحقق من الطريق قبل العبور.';
+      case 'stairs_hazard':
+        return `انتبه! يوجد ${obj} ${dir}. تقدم بحذر.`;
+      case 'obstacle_slow':
+        return `يرجى التمهل. يوجد ${obj} ${dir}.`;
+      case 'object_detected':
+        return approxMeters !== null
+          ? `يوجد ${obj} ${dir} على مسافة تقارب ${approxMeters} متر.`
+          : `يوجد ${obj} ${dir}.`;
     }
   }
 

@@ -12,14 +12,24 @@ import {
   ChevronRight,
   Compass,
   Home,
+  Landmark,
   LocateFixed,
   MapPin,
   Navigation,
+  RefreshCw,
   Search,
   Square,
+  TrainFront,
   Volume2,
 } from 'lucide-react';
-import type { ActiveNavigationRoute, WalkingStep } from '../types/smartAssist.ts';
+import type {
+  ActiveNavigationRoute,
+  AlertPriority,
+  NearbyNavigationPoi,
+  NearbyPoiCategory,
+  SupportedLanguage,
+  WalkingStep,
+} from '../types/smartAssist.ts';
 
 const MAPS_API_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) ?? '';
 
@@ -33,9 +43,21 @@ interface NavigationPanelProps {
   pendingRequest: NavigationRequest | null;
   homeAddress: string;
   activeRoute: ActiveNavigationRoute | null;
+  language: SupportedLanguage;
+  announceLandmarks: boolean;
+  announceTransit: boolean;
+  announcementRadiusMeters: number;
+  nearbyScanRequestId: number;
+  onToggleLandmarks: (enabled: boolean) => void;
+  onToggleTransit: (enabled: boolean) => void;
   onRouteComputed: (route: ActiveNavigationRoute) => void;
   onStopNavigation: () => void;
   onSpeakNavigation: (message: string) => void;
+  onSpeakPoi: (
+    message: string,
+    direction: 'left' | 'ahead' | 'right',
+    priority?: AlertPriority,
+  ) => void;
   onStepIndexChange: (index: number) => void;
 }
 
@@ -103,6 +125,377 @@ function isQuotaError(err: unknown): boolean {
     text.includes('429') ||
     text.includes('Quota')
   );
+}
+
+const TRANSIT_PRIMARY_TYPES = [
+  'transit_station',
+  'bus_station',
+  'bus_stop',
+  'subway_station',
+  'train_station',
+  'light_rail_station',
+] as const;
+
+const LANDMARK_PRIMARY_TYPES = [
+  'tourist_attraction',
+  'historical_landmark',
+  'monument',
+  'museum',
+  'park',
+  'library',
+  'hospital',
+  'university',
+  'city_hall',
+  'place_of_worship',
+] as const;
+
+const TRANSIT_TYPE_SET = new Set<string>(TRANSIT_PRIMARY_TYPES);
+
+function computeBearingDegrees(
+  from: { lat: number; lng: number },
+  to: { lat: number; lng: number },
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const toDeg = (rad: number) => (rad * 180) / Math.PI;
+  const lat1 = toRad(from.lat);
+  const lat2 = toRad(to.lat);
+  const dLng = toRad(to.lng - from.lng);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function getRelativePoiDirection(
+  origin: { lat: number; lng: number },
+  headingDeg: number | null,
+  target: { lat: number; lng: number },
+): 'ahead' | 'left' | 'right' | 'nearby' {
+  if (headingDeg === null) return 'nearby';
+  const targetBearing = computeBearingDegrees(origin, target);
+  const diff = ((targetBearing - headingDeg + 540) % 360) - 180; // [-180, 180]
+  if (Math.abs(diff) <= 42) return 'ahead';
+  if (diff > 42 && diff <= 145) return 'right';
+  if (diff < -42 && diff >= -145) return 'left';
+  return 'nearby';
+}
+
+function formatPrimaryTypeFallback(rawType: string | null | undefined): string {
+  if (!rawType) return 'Landmark';
+  return rawType
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatPoiAnnouncement(
+  poi: NearbyNavigationPoi,
+  language: SupportedLanguage,
+): string {
+  const roundedMeters = Math.max(5, Math.round(poi.distanceMeters / 5) * 5);
+
+  if (language === 'mr-IN') {
+    const dirPhrase =
+      poi.relativeDirection === 'ahead'
+        ? 'समोर'
+        : poi.relativeDirection === 'left'
+          ? 'डाव्या बाजूला'
+          : poi.relativeDirection === 'right'
+            ? 'उजव्या बाजूला'
+            : 'जवळ';
+    const prefix = poi.category === 'transit' ? 'जवळचे वाहतूक स्टेशन' : 'जवळचे महत्त्वाचे ठिकाण';
+    return `${prefix}: ${poi.name}, ${poi.primaryTypeLabel}, अंदाजे ${roundedMeters} मीटर ${dirPhrase}.`;
+  }
+
+  if (language === 'hi-IN') {
+    const dirPhrase =
+      poi.relativeDirection === 'ahead'
+        ? 'आगे'
+        : poi.relativeDirection === 'left'
+          ? 'बाईं ओर'
+          : poi.relativeDirection === 'right'
+            ? 'दाईं ओर'
+            : 'पास';
+    const prefix = poi.category === 'transit' ? 'पास का ट्रांज़िट स्टेशन' : 'पास का प्रमुख स्थान';
+    return `${prefix}: ${poi.name}, ${poi.primaryTypeLabel}, लगभग ${roundedMeters} मीटर ${dirPhrase}।`;
+  }
+
+  const dirPhrase =
+    poi.relativeDirection === 'ahead'
+      ? 'ahead'
+      : poi.relativeDirection === 'left'
+        ? 'on your left'
+        : poi.relativeDirection === 'right'
+          ? 'on your right'
+          : 'nearby';
+  const prefix = poi.category === 'transit' ? 'Public transit nearby' : 'Notable landmark nearby';
+  return `${prefix}: ${poi.name}, ${poi.primaryTypeLabel}, approximately ${roundedMeters} metres ${dirPhrase}.`;
+}
+
+function formatRelativeSideBadge(dir: NearbyNavigationPoi['relativeDirection']): string {
+  switch (dir) {
+    case 'ahead':
+      return 'Ahead';
+    case 'left':
+      return 'On your left';
+    case 'right':
+      return 'On your right';
+    default:
+      return 'Nearby';
+  }
+}
+
+/**
+ * Modern Places API (New) Place.searchNearby monitor for walking navigation.
+ * Discovers public transit stations and notable landmarks near the walker's current
+ * position or active route step without using any deprecated PlacesService APIs.
+ * Doc: https://developers.google.com/maps/documentation/javascript/nearby-search?utm_campaign=gmp_mcp_codeassist_v1_aistudio
+ */
+function NearbyLandmarksMonitor({
+  scanCenter,
+  headingDeg,
+  isRouteActive,
+  routeSessionKey,
+  announceLandmarks,
+  announceTransit,
+  radiusMeters,
+  language,
+  manualScanTrigger,
+  onPoisUpdated,
+  onAutoAnnouncePoi,
+  onManualSummary,
+  onScanningChange,
+}: {
+  scanCenter: { lat: number; lng: number } | null;
+  headingDeg: number | null;
+  isRouteActive: boolean;
+  routeSessionKey: string;
+  announceLandmarks: boolean;
+  announceTransit: boolean;
+  radiusMeters: number;
+  language: SupportedLanguage;
+  manualScanTrigger: number;
+  onPoisUpdated: (pois: NearbyNavigationPoi[]) => void;
+  onAutoAnnouncePoi: (poi: NearbyNavigationPoi) => void;
+  onManualSummary: (pois: NearbyNavigationPoi[]) => void;
+  onScanningChange: (scanning: boolean) => void;
+}) {
+  const placesLib = useMapsLibrary('places');
+
+  const announcedIdsRef = useRef<Set<string>>(new Set());
+  const lastScanPosRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastScanAtRef = useRef<number>(0);
+  const lastManualTriggerRef = useRef<number>(0);
+  const quotaBlockedRef = useRef<boolean>(false);
+  const inFlightRef = useRef<boolean>(false);
+
+  const onPoisUpdatedRef = useRef(onPoisUpdated);
+  const onAutoAnnouncePoiRef = useRef(onAutoAnnouncePoi);
+  const onManualSummaryRef = useRef(onManualSummary);
+  const onScanningChangeRef = useRef(onScanningChange);
+
+  useEffect(() => {
+    onPoisUpdatedRef.current = onPoisUpdated;
+    onAutoAnnouncePoiRef.current = onAutoAnnouncePoi;
+    onManualSummaryRef.current = onManualSummary;
+    onScanningChangeRef.current = onScanningChange;
+  });
+
+  // Reset announced set when starting or stopping a route
+  useEffect(() => {
+    announcedIdsRef.current.clear();
+    lastScanPosRef.current = null;
+    lastScanAtRef.current = 0;
+    if (!routeSessionKey) {
+      onPoisUpdatedRef.current([]);
+    }
+  }, [routeSessionKey]);
+
+  useEffect(() => {
+    const isManual = manualScanTrigger > 0 && manualScanTrigger !== lastManualTriggerRef.current;
+
+    if (!placesLib || !scanCenter) {
+      return;
+    }
+    if (!announceLandmarks && !announceTransit && !isManual) {
+      onPoisUpdatedRef.current([]);
+      return;
+    }
+    if (!isRouteActive && !isManual) {
+      return;
+    }
+    if (quotaBlockedRef.current || inFlightRef.current) {
+      return;
+    }
+
+    // Throttle automatic scans by both movement (>= 85m) and time (>= 25s) to stay quota-friendly
+    if (!isManual && lastScanPosRef.current) {
+      const movedMeters = haversineMeters(lastScanPosRef.current, scanCenter);
+      const elapsedMs = Date.now() - lastScanAtRef.current;
+      if (movedMeters < 85 || elapsedMs < 25_000) {
+        return;
+      }
+    }
+
+    if (isManual) {
+      lastManualTriggerRef.current = manualScanTrigger;
+    }
+
+    const includedPrimaryTypes: string[] = [];
+    if (announceTransit || (isManual && !announceLandmarks && !announceTransit)) {
+      includedPrimaryTypes.push(...TRANSIT_PRIMARY_TYPES);
+    }
+    if (announceLandmarks || (isManual && !announceLandmarks && !announceTransit)) {
+      includedPrimaryTypes.push(...LANDMARK_PRIMARY_TYPES);
+    }
+
+    let cancelled = false;
+    inFlightRef.current = true;
+    onScanningChangeRef.current(true);
+
+    const runNearbyScan = async () => {
+      try {
+        const searchRadius = Math.max(100, Math.min(400, radiusMeters + 80));
+        const rankPref =
+          (
+            placesLib as unknown as {
+              SearchNearbyRankPreference?: { DISTANCE?: string };
+            }
+          ).SearchNearbyRankPreference?.DISTANCE ?? 'DISTANCE';
+
+        const searchRequest: Record<string, unknown> = {
+          fields: ['id', 'displayName', 'location', 'primaryType', 'primaryTypeDisplayName'],
+          locationRestriction: {
+            center: { lat: scanCenter.lat, lng: scanCenter.lng },
+            radius: searchRadius,
+          },
+          includedPrimaryTypes,
+          maxResultCount: 10,
+          rankPreference: rankPref,
+          language,
+        };
+
+        const searchNearbyFn = (
+          placesLib.Place as unknown as {
+            searchNearby?: (req: Record<string, unknown>) => Promise<{
+              places?: Array<{
+                id?: string;
+                displayName?: string | null;
+                location?: LatLngLike | null;
+                primaryType?: string | null;
+                primaryTypeDisplayName?: string | null;
+              }>;
+            }>;
+          }
+        ).searchNearby;
+
+        if (!searchNearbyFn) {
+          return;
+        }
+
+        const response = await searchNearbyFn(searchRequest);
+        if (cancelled) return;
+
+        lastScanPosRef.current = scanCenter;
+        lastScanAtRef.current = Date.now();
+
+        const rawPlaces = response.places ?? [];
+        const seenNames = new Set<string>();
+        const discovered: NearbyNavigationPoi[] = [];
+
+        for (const place of rawPlaces) {
+          const loc = readLatLng(place.location ?? undefined);
+          const name = place.displayName?.trim();
+          if (!loc || !name) continue;
+          const dedupeKey = name.toLowerCase();
+          if (seenNames.has(dedupeKey)) continue;
+          seenNames.add(dedupeKey);
+
+          const rawType = place.primaryType ?? '';
+          const category: NearbyPoiCategory = TRANSIT_TYPE_SET.has(rawType)
+            ? 'transit'
+            : 'landmark';
+          const dist = Math.round(haversineMeters(scanCenter, loc));
+          const id = place.id || `${dedupeKey}-${loc.lat.toFixed(4)}`;
+
+          discovered.push({
+            id,
+            name,
+            category,
+            primaryTypeLabel:
+              place.primaryTypeDisplayName?.trim() || formatPrimaryTypeFallback(rawType),
+            location: loc,
+            distanceMeters: dist,
+            relativeDirection: getRelativePoiDirection(scanCenter, headingDeg, loc),
+            announced: announcedIdsRef.current.has(id),
+          });
+        }
+
+        // Prioritize closest places, with slight boost for public transit within the same band
+        discovered.sort((a, b) => a.distanceMeters - b.distanceMeters);
+
+        if (isManual) {
+          const topManual = discovered.slice(0, 3);
+          topManual.forEach((p) => {
+            announcedIdsRef.current.add(p.id);
+            p.announced = true;
+          });
+          onPoisUpdatedRef.current(discovered);
+          onManualSummaryRef.current(discovered);
+          return;
+        }
+
+        // Auto-announce up to 2 unannounced POIs within configured announcement radius
+        // (1 closest transit station + 1 closest landmark, so announcements stay focused and clear)
+        const withinRange = discovered.filter(
+          (p) => p.distanceMeters <= radiusMeters && !announcedIdsRef.current.has(p.id),
+        );
+        const toAnnounce: NearbyNavigationPoi[] = [];
+        const firstTransit = withinRange.find((p) => p.category === 'transit');
+        const firstLandmark = withinRange.find((p) => p.category === 'landmark');
+        if (firstTransit) toAnnounce.push(firstTransit);
+        if (firstLandmark) toAnnounce.push(firstLandmark);
+
+        for (const poi of toAnnounce) {
+          announcedIdsRef.current.add(poi.id);
+          poi.announced = true;
+          onAutoAnnouncePoiRef.current(poi);
+        }
+
+        onPoisUpdatedRef.current(discovered);
+      } catch (err) {
+        if (cancelled) return;
+        if (isQuotaError(err)) {
+          quotaBlockedRef.current = true;
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        } else {
+          console.warn('Nearby landmarks scan unavailable:', err);
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (!cancelled) {
+          onScanningChangeRef.current(false);
+        }
+      }
+    };
+
+    void runNearbyScan();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    placesLib,
+    scanCenter,
+    headingDeg,
+    isRouteActive,
+    announceLandmarks,
+    announceTransit,
+    radiusMeters,
+    language,
+    manualScanTrigger,
+  ]);
+
+  return null;
 }
 
 /**
@@ -543,7 +936,7 @@ function WalkingRouteEngine({
         lastFetchedKeyRef.current = requestKey;
         inFlightKeyRef.current = null;
         onLoadingRef.current(false);
-        console.error('Walking navigation error:', err);
+        console.warn('Walking navigation error:', err);
         if (isQuotaError(err)) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
           onErrorRef.current(
@@ -590,9 +983,17 @@ export function NavigationPanel({
   pendingRequest,
   homeAddress,
   activeRoute,
+  language,
+  announceLandmarks,
+  announceTransit,
+  announcementRadiusMeters,
+  nearbyScanRequestId,
+  onToggleLandmarks,
+  onToggleTransit,
   onRouteComputed,
   onStopNavigation,
   onSpeakNavigation,
+  onSpeakPoi,
   onStepIndexChange,
 }: NavigationPanelProps) {
   const [originInput, setOriginInput] = useState('');
@@ -603,12 +1004,18 @@ export function NavigationPanel({
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(
     null,
   );
+  const [walkingHeadingDeg, setWalkingHeadingDeg] = useState<number | null>(null);
+  const prevGpsPosRef = useRef<{ lat: number; lng: number } | null>(null);
   const [locationStatus, setLocationStatus] = useState<
     'idle' | 'requesting' | 'granted' | 'denied' | 'unavailable'
   >('idle');
   const [locationError, setLocationError] = useState<string | null>(null);
   const [routeError, setRouteError] = useState<string>('');
   const [isComputing, setIsComputing] = useState(false);
+
+  const [nearbyPois, setNearbyPois] = useState<NearbyNavigationPoi[]>([]);
+  const [isScanningNearby, setIsScanningNearby] = useState(false);
+  const [manualScanCounter, setManualScanCounter] = useState(0);
 
   const [activeRequest, setActiveRequest] = useState<{
     id: number;
@@ -677,6 +1084,12 @@ export function NavigationPanel({
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const live = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        if (prevGpsPosRef.current && haversineMeters(prevGpsPosRef.current, live) >= 6) {
+          setWalkingHeadingDeg(computeBearingDegrees(prevGpsPosRef.current, live));
+          prevGpsPosRef.current = live;
+        } else if (!prevGpsPosRef.current) {
+          prevGpsPosRef.current = live;
+        }
         setUserLocation(live);
 
         const route = activeRouteRef.current;
@@ -752,6 +1165,27 @@ export function NavigationPanel({
     void triggerNavigation(pendingRequest.kind, pendingRequest.query);
   }, [pendingRequest, triggerNavigation]);
 
+  // React to voice-command nearby landmark/transit announcement requests from App.tsx
+  const handledNearbyReqRef = useRef<number>(0);
+  const triggerNearbyScan = useCallback(async () => {
+    if (!userLocation && !activeRoute) {
+      const coords = await requestCurrentLocation();
+      if (!coords) {
+        onSpeakNavigation(
+          'GPS location is unavailable. Start a walking route or enable GPS to hear nearby landmarks and transit stations.',
+        );
+        return;
+      }
+    }
+    setManualScanCounter((prev) => prev + 1);
+  }, [activeRoute, onSpeakNavigation, requestCurrentLocation, userLocation]);
+
+  useEffect(() => {
+    if (!nearbyScanRequestId || nearbyScanRequestId === handledNearbyReqRef.current) return;
+    handledNearbyReqRef.current = nearbyScanRequestId;
+    void triggerNearbyScan();
+  }, [nearbyScanRequestId, triggerNearbyScan]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     void triggerNavigation('destination', destinationInput);
@@ -760,11 +1194,71 @@ export function NavigationPanel({
   const handleStop = () => {
     setActiveRequest({ id: 0, kind: '', query: '' });
     setRouteError('');
+    setNearbyPois([]);
     onStopNavigation();
   };
 
   const currentStep = activeRoute?.steps[activeRoute.currentStepIndex] ?? null;
   const originMarkerPos = activeRoute?.origin ?? userLocation;
+
+  // Determine the active scan center: live GPS when available, or current step/origin on route
+  const prevStepEnd =
+    activeRoute && activeRoute.currentStepIndex > 0
+      ? activeRoute.steps[activeRoute.currentStepIndex - 1]?.endLocation ?? null
+      : null;
+  const effectiveScanCenter =
+    userLocation ?? prevStepEnd ?? activeRoute?.origin ?? null;
+
+  // Estimate walker heading from live GPS movement, or fall back to current route step vector
+  const effectiveHeadingDeg =
+    walkingHeadingDeg ??
+    (effectiveScanCenter && currentStep?.endLocation
+      ? computeBearingDegrees(effectiveScanCenter, currentStep.endLocation)
+      : activeRoute
+        ? computeBearingDegrees(activeRoute.origin, activeRoute.destination)
+        : null);
+
+  const routeSessionKey = activeRoute
+    ? `${activeRoute.origin.lat.toFixed(4)},${activeRoute.origin.lng.toFixed(4)}->${activeRoute.destinationName}`
+    : '';
+
+  const handleAutoAnnouncePoi = useCallback(
+    (poi: NearbyNavigationPoi) => {
+      const msg = formatPoiAnnouncement(poi, language);
+      const spatialDir =
+        poi.relativeDirection === 'left' || poi.relativeDirection === 'right'
+          ? poi.relativeDirection
+          : 'ahead';
+      onSpeakPoi(msg, spatialDir, 5);
+    },
+    [language, onSpeakPoi],
+  );
+
+  const handleManualPoiSummary = useCallback(
+    (pois: NearbyNavigationPoi[]) => {
+      if (pois.length === 0) {
+        const emptyMsg =
+          language === 'mr-IN'
+            ? `अंदाजे ${announcementRadiusMeters} मीटरच्या आत कोणतेही प्रमुख ठिकाण किंवा वाहतूक स्टेशन आढळले नाही.`
+            : language === 'hi-IN'
+              ? `लगभग ${announcementRadiusMeters} मीटर के भीतर कोई प्रमुख स्थान या ट्रांज़िट स्टेशन नहीं मिला।`
+              : `No notable landmarks or public transit stations were found within approximately ${announcementRadiusMeters} metres.`;
+        onSpeakNavigation(emptyMsg);
+        return;
+      }
+
+      const topItems = pois.slice(0, 3);
+      const summary = topItems
+        .map((poi) => formatPoiAnnouncement(poi, language))
+        .join(' ');
+      const topDir =
+        topItems[0]?.relativeDirection === 'left' || topItems[0]?.relativeDirection === 'right'
+          ? topItems[0].relativeDirection
+          : 'ahead';
+      onSpeakPoi(summary, topDir, 4);
+    },
+    [announcementRadiusMeters, language, onSpeakNavigation, onSpeakPoi],
+  );
 
   const content = (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1025,6 +1519,22 @@ export function NavigationPanel({
                   </AdvancedMarker>
                 )}
 
+                {nearbyPois.map((poi) => (
+                  <AdvancedMarker
+                    key={poi.id}
+                    position={poi.location}
+                    title={`${poi.name} (${poi.primaryTypeLabel})`}
+                  >
+                    <Pin
+                      background={poi.category === 'transit' ? '#0d9488' : '#7c3aed'}
+                      borderColor="#ffffff"
+                      glyphColor="#ffffff"
+                      glyphText={poi.category === 'transit' ? 'T' : 'L'}
+                      scale={0.85}
+                    />
+                  </AdvancedMarker>
+                ))}
+
                 <WalkingRouteEngine
                   gpsLat={userLocation?.lat ?? null}
                   gpsLng={userLocation?.lng ?? null}
@@ -1044,10 +1554,10 @@ export function NavigationPanel({
       </div>
 
       {/* Right Column: Active Route Summary & Step-by-Step Walking Instructions */}
-      <div className="lg:col-span-5">
+      <div className="lg:col-span-5 space-y-5">
         <section
           aria-label="Turn-by-turn walking directions"
-          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 h-full flex flex-col"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-col"
         >
           <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
@@ -1159,7 +1669,7 @@ export function NavigationPanel({
               )}
 
               {/* Full Steps List */}
-              <ol className="flex-1 overflow-y-auto max-h-[320px] divide-y divide-slate-200 dark:divide-slate-800">
+              <ol className="flex-1 overflow-y-auto max-h-[280px] divide-y divide-slate-200 dark:divide-slate-800">
                 {activeRoute.steps.map((step, idx) => {
                   const isCurrent = idx === activeRoute.currentStepIndex;
                   return (
@@ -1195,6 +1705,134 @@ export function NavigationPanel({
             </div>
           )}
         </section>
+
+        {/* Nearby Notable Landmarks & Public Transit Stations Card */}
+        <section
+          aria-label="Nearby landmarks and public transit announcements"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <Landmark
+                  className="h-4 w-4 text-violet-600 dark:text-violet-400"
+                  aria-hidden="true"
+                />
+                Nearby Landmarks &amp; Transit
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Automatically announces stations and notable landmarks within ~{announcementRadiusMeters} m while walking.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isScanningNearby || !MAPS_API_KEY}
+              onClick={() => void triggerNearbyScan()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isScanningNearby ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {isScanningNearby ? 'Scanning...' : 'Announce Nearby'}
+            </button>
+          </div>
+
+          {/* Quick Category Toggles */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={announceTransit}
+              onClick={() => onToggleTransit(!announceTransit)}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                announceTransit
+                  ? 'border-teal-600 bg-teal-600/10 text-teal-800 dark:border-teal-500/60 dark:text-teal-200'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <TrainFront className="h-3.5 w-3.5" aria-hidden="true" />
+              Public Transit: {announceTransit ? 'On' : 'Off'}
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={announceLandmarks}
+              onClick={() => onToggleLandmarks(!announceLandmarks)}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                announceLandmarks
+                  ? 'border-violet-600 bg-violet-600/10 text-violet-800 dark:border-violet-500/60 dark:text-violet-200'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Landmark className="h-3.5 w-3.5" aria-hidden="true" />
+              Landmarks: {announceLandmarks ? 'On' : 'Off'}
+            </button>
+          </div>
+
+          {nearbyPois.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              {!announceLandmarks && !announceTransit
+                ? 'Both public transit and landmark announcements are turned off. Enable either switch above or tap "Announce Nearby" to scan on demand.'
+                : activeRoute
+                  ? 'No notable landmarks or transit stations detected near this segment yet. Tap "Announce Nearby" to refresh.'
+                  : 'Start a walking route or tap "Announce Nearby" to hear nearby bus stops, metro stations, parks, and landmarks.'}
+            </p>
+          ) : (
+            <ul className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[240px] overflow-y-auto">
+              {nearbyPois.map((poi) => (
+                <li
+                  key={poi.id}
+                  className="py-2.5 flex items-start justify-between gap-3"
+                >
+                  <div className="min-w-0 flex items-start gap-2.5">
+                    <span
+                      className={`mt-0.5 inline-flex h-6 w-6 items-center justify-center rounded-md shrink-0 ${
+                        poi.category === 'transit'
+                          ? 'bg-teal-600/15 text-teal-700 dark:text-teal-300'
+                          : 'bg-violet-600/15 text-violet-700 dark:text-violet-300'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {poi.category === 'transit' ? (
+                        <TrainFront className="h-3.5 w-3.5" />
+                      ) : (
+                        <Landmark className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {poi.name}
+                      </p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                        {poi.primaryTypeLabel} · ~{Math.max(5, Math.round(poi.distanceMeters / 5) * 5)} m ·{' '}
+                        {formatRelativeSideBadge(poi.relativeDirection)}
+                        {poi.announced ? ' · Announced' : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const msg = formatPoiAnnouncement(poi, language);
+                      const dir =
+                        poi.relativeDirection === 'left' || poi.relativeDirection === 'right'
+                          ? poi.relativeDirection
+                          : 'ahead';
+                      onSpeakPoi(msg, dir, 4);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    aria-label={`Speak ${poi.name}`}
+                  >
+                    <Volume2 className="h-3 w-3" aria-hidden="true" />
+                    Speak
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       </div>
     </div>
   );
@@ -1210,6 +1848,21 @@ export function NavigationPanel({
         biasLat={userLocation?.lat ?? null}
         biasLng={userLocation?.lng ?? null}
         onSuggestions={setSuggestions}
+      />
+      <NearbyLandmarksMonitor
+        scanCenter={effectiveScanCenter}
+        headingDeg={effectiveHeadingDeg}
+        isRouteActive={Boolean(activeRoute)}
+        routeSessionKey={routeSessionKey}
+        announceLandmarks={announceLandmarks}
+        announceTransit={announceTransit}
+        radiusMeters={announcementRadiusMeters}
+        language={language}
+        manualScanTrigger={manualScanCounter}
+        onPoisUpdated={setNearbyPois}
+        onAutoAnnouncePoi={handleAutoAnnouncePoi}
+        onManualSummary={handleManualPoiSummary}
+        onScanningChange={setIsScanningNearby}
       />
       {content}
     </APIProvider>
