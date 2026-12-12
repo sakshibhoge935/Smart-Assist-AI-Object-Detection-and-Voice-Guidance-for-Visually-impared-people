@@ -1,4 +1,9 @@
-import type { AlertPriority, AlertSource, VoiceAlertItem } from '../types/smartAssist.ts';
+import type {
+  AlertPriority,
+  AlertSource,
+  SupportedLanguage,
+  VoiceAlertItem,
+} from '../types/smartAssist.ts';
 
 interface QueuedAnnouncement {
   id: string;
@@ -12,9 +17,11 @@ export class VoiceGuidanceEngine {
   private enabled = true;
   private rate = 1.05;
   private volume = 1.0;
+  private language: SupportedLanguage = 'en-IN';
   private queue: QueuedAnnouncement[] = [];
   private activePriority: AlertPriority | null = null;
   private isSpeaking = false;
+  private lastEndedAt = 0;
   private lastMessage: string | null = null;
   private recentSpoken = new Map<string, number>();
   private onSpokenCallback: ((item: VoiceAlertItem) => void) | null = null;
@@ -23,11 +30,24 @@ export class VoiceGuidanceEngine {
     return typeof window !== 'undefined' && 'speechSynthesis' in window;
   }
 
+  /**
+   * Returns true while TTS is speaking or within 450ms after finishing,
+   * so continuous speech recognition ignores echo from Smart Assist's own voice.
+   */
+  isSpeakingOrCoolingDown(): boolean {
+    return this.isSpeaking || Date.now() - this.lastEndedAt < 450;
+  }
+
   setOnSpoken(cb: (item: VoiceAlertItem) => void): void {
     this.onSpokenCallback = cb;
   }
 
-  configure(options: { enabled?: boolean; rate?: number; volume?: number }): void {
+  configure(options: {
+    enabled?: boolean;
+    rate?: number;
+    volume?: number;
+    language?: SupportedLanguage;
+  }): void {
     if (typeof options.enabled === 'boolean') {
       this.enabled = options.enabled;
       if (!this.enabled) {
@@ -40,6 +60,9 @@ export class VoiceGuidanceEngine {
     if (typeof options.volume === 'number') {
       this.volume = Math.max(0, Math.min(1, options.volume));
     }
+    if (options.language) {
+      this.language = options.language;
+    }
   }
 
   getLastMessage(): string | null {
@@ -50,6 +73,7 @@ export class VoiceGuidanceEngine {
     this.queue = [];
     this.isSpeaking = false;
     this.activePriority = null;
+    this.lastEndedAt = Date.now();
     if (this.isSupported()) {
       window.speechSynthesis.cancel();
     }
@@ -73,14 +97,12 @@ export class VoiceGuidanceEngine {
     const now = Date.now();
     const normalizedKey = clean.toLowerCase();
 
-    // Suppress repeated identical messages within cooldown unless forced (e.g. Repeat button)
     const cooldownMs = priority <= 2 ? 4000 : priority <= 4 ? 7000 : 12000;
     const lastSpokenAt = this.recentSpoken.get(normalizedKey);
     if (!force && lastSpokenAt && now - lastSpokenAt < cooldownMs) {
       return;
     }
 
-    // Prune old cache entries
     if (this.recentSpoken.size > 60) {
       for (const [k, ts] of this.recentSpoken.entries()) {
         if (now - ts > 30000) this.recentSpoken.delete(k);
@@ -95,7 +117,6 @@ export class VoiceGuidanceEngine {
       queuedAt: now,
     };
 
-    // Always log to recent alerts feed even if voice output is muted
     this.lastMessage = clean;
     this.recentSpoken.set(normalizedKey, now);
     this.onSpokenCallback?.({
@@ -110,7 +131,6 @@ export class VoiceGuidanceEngine {
       return;
     }
 
-    // Urgent preemption: Priority 1 or 2 interrupts lower-priority ongoing speech
     if (
       this.isSpeaking &&
       this.activePriority !== null &&
@@ -125,7 +145,6 @@ export class VoiceGuidanceEngine {
       return;
     }
 
-    // Drop stale low-priority queue backlog if queue grows > 4
     if (this.queue.length >= 4) {
       this.queue = this.queue.filter((q) => q.priority <= 3);
     }
@@ -136,6 +155,42 @@ export class VoiceGuidanceEngine {
     if (!this.isSpeaking) {
       this.processNext();
     }
+  }
+
+  private cachedVoices: SpeechSynthesisVoice[] = [];
+
+  constructor() {
+    if (this.isSupported()) {
+      const refresh = () => {
+        this.cachedVoices = window.speechSynthesis.getVoices();
+      };
+      refresh();
+      window.speechSynthesis.addEventListener?.('voiceschanged', refresh);
+    }
+  }
+
+  private pickVoiceForLanguage(lang: SupportedLanguage): SpeechSynthesisVoice | null {
+    if (!this.isSupported()) return null;
+    const liveVoices = window.speechSynthesis.getVoices();
+    const voices = liveVoices.length > 0 ? liveVoices : this.cachedVoices;
+    if (!voices.length) return null;
+
+    const target = lang.toLowerCase();
+    const prefix = target.split('-')[0];
+
+    const exactMatches = voices.filter((v) => v.lang.toLowerCase() === target);
+    const preferredExact =
+      exactMatches.find((v) => /google|natural|neural/i.test(v.name)) ?? exactMatches[0];
+    if (preferredExact) return preferredExact;
+
+    const prefixMatches = voices.filter((v) =>
+      v.lang.toLowerCase().startsWith(prefix),
+    );
+    const preferredPrefix =
+      prefixMatches.find((v) => /google|natural|neural/i.test(v.name)) ?? prefixMatches[0];
+    if (preferredPrefix) return preferredPrefix;
+
+    return null;
   }
 
   private processNext(): void {
@@ -149,6 +204,7 @@ export class VoiceGuidanceEngine {
     if (!next) {
       this.isSpeaking = false;
       this.activePriority = null;
+      this.lastEndedAt = Date.now();
       return;
     }
 
@@ -158,17 +214,23 @@ export class VoiceGuidanceEngine {
     const utterance = new SpeechSynthesisUtterance(next.message);
     utterance.rate = this.rate;
     utterance.volume = this.volume;
-    utterance.lang = 'en-US';
+    utterance.lang = this.language;
+    const matchedVoice = this.pickVoiceForLanguage(this.language);
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
+    }
 
     utterance.onend = () => {
       this.isSpeaking = false;
       this.activePriority = null;
+      this.lastEndedAt = Date.now();
       this.processNext();
     };
 
     utterance.onerror = () => {
       this.isSpeaking = false;
       this.activePriority = null;
+      this.lastEndedAt = Date.now();
       this.processNext();
     };
 
@@ -177,6 +239,7 @@ export class VoiceGuidanceEngine {
     } catch {
       this.isSpeaking = false;
       this.activePriority = null;
+      this.lastEndedAt = Date.now();
     }
   }
 }

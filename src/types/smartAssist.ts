@@ -11,12 +11,62 @@ export type AlertSource =
   | 'detection'
   | 'scene'
   | 'ocr'
+  | 'medicine'
+  | 'currency'
+  | 'sos'
+  | 'reminder'
   | 'navigation'
   | 'command';
 
 export type ProcessingMode = 'hybrid' | 'edge_only';
 
 export type DetectionSource = 'edge' | 'cloud' | 'fused';
+
+export type HapticPatternId =
+  | 'single_short'
+  | 'double_tap'
+  | 'triple_fast'
+  | 'long_hold'
+  | 'heartbeat'
+  | 'rapid_sos'
+  | 'off';
+
+export type HapticPatternPreset =
+  | 'pulse_cadence'
+  | 'urgent_burst'
+  | 'gentle_taps'
+  | 'morse_distinct'
+  | 'custom';
+
+export type HapticIntensity = 'subtle' | 'standard' | 'strong';
+
+export interface HapticPreferences {
+  preset: HapticPatternPreset;
+  intensity: HapticIntensity;
+  distancePatterns: {
+    veryNear: HapticPatternId;
+    near: HapticPatternId;
+    medium: HapticPatternId;
+    far: HapticPatternId;
+  };
+  severityPatterns: {
+    critical: HapticPatternId;
+    warning: HapticPatternId;
+    caution: HapticPatternId;
+  };
+}
+
+export type SupportedLanguage =
+  | 'en-IN'
+  | 'hi-IN'
+  | 'mr-IN'
+  | 'ta-IN'
+  | 'te-IN'
+  | 'kn-IN'
+  | 'gu-IN'
+  | 'bn-IN'
+  | 'es-ES'
+  | 'fr-FR';
 
 export interface CloudDetectedObject {
   objectName: string;
@@ -102,6 +152,63 @@ export interface OcrResult {
   timestamp: string;
 }
 
+export interface MedicineRecognitionResult {
+  detected: boolean;
+  medicineName: string;
+  activeIngredients: string | null;
+  dosageInfo: string | null;
+  expiryDate: string | null;
+  expiryStatus: 'valid' | 'expired' | 'unclear';
+  usageSummary: string;
+  warnings: string;
+  spokenSummary: string;
+  timestamp: string;
+}
+
+export interface CurrencyItem {
+  currency: string;
+  denomination: number;
+  count: number;
+  form: 'note' | 'coin';
+  confidence: 'high' | 'medium';
+}
+
+export interface CurrencyRecognitionResult {
+  detected: boolean;
+  currencyCode: string | null;
+  totalAmount: number | null;
+  items: CurrencyItem[];
+  spokenSummary: string;
+  timestamp: string;
+}
+
+export interface EmergencyContactItem {
+  contactId: number;
+  name: string;
+  relationship: string;
+  phoneNumber: string;
+  isPrimary: boolean;
+  createdAt?: string;
+}
+
+export interface ReminderItem {
+  reminderId: number;
+  title: string;
+  dueAt: string | null;
+  completed: boolean;
+  createdAt?: string;
+}
+
+export interface StoredMedicineScanRow {
+  scanId: number;
+  medicineName: string;
+  dosageInfo: string | null;
+  expiryDate: string | null;
+  usageSummary: string;
+  warnings: string | null;
+  scannedAt: string;
+}
+
 export interface VoiceAlertItem {
   id: string;
   message: string;
@@ -113,11 +220,14 @@ export interface VoiceAlertItem {
 export type VoiceIntentType =
   | 'start'
   | 'stop'
+  | 'precision_scan'
   | 'describe_scene'
   | 'check_front'
   | 'check_left'
   | 'check_right'
   | 'read_sign'
+  | 'identify_medicine'
+  | 'identify_currency'
   | 'identify_person'
   | 'describe_object'
   | 'repeat_last'
@@ -125,6 +235,25 @@ export type VoiceIntentType =
   | 'navigate_destination'
   | 'find_nearest'
   | 'stop_navigation'
+  | 'next_step'
+  | 'previous_step'
+  | 'repeat_step'
+  | 'where_am_i'
+  | 'trigger_sos'
+  | 'add_reminder'
+  | 'list_reminders'
+  | 'clear_reminders'
+  | 'open_tab'
+  | 'set_processing_mode'
+  | 'set_language'
+  | 'set_speech_rate'
+  | 'set_volume'
+  | 'toggle_voice'
+  | 'toggle_spatial_audio'
+  | 'toggle_haptics'
+  | 'toggle_theme'
+  | 'toggle_continuous_listening'
+  | 'help'
   | 'unknown';
 
 export interface VoiceCommandResult {
@@ -132,6 +261,12 @@ export interface VoiceCommandResult {
   spokenResponse: string;
   destination?: string;
   searchQuery?: string;
+  tab?: 'vision' | 'navigation' | 'safety' | 'history' | 'settings';
+  processingMode?: ProcessingMode;
+  language?: SupportedLanguage;
+  reminderTitle?: string;
+  reminderMinutes?: number;
+  direction?: 'up' | 'down' | 'on' | 'off' | 'dark' | 'light';
 }
 
 export interface SmartAssistSettings {
@@ -139,7 +274,11 @@ export interface SmartAssistSettings {
   detectionIntervalMs: number;
   autoSceneIntervalSec: number;
   processingMode: ProcessingMode;
+  language: SupportedLanguage;
+  continuousListening: boolean;
   enableSpatialAudio: boolean;
+  enableHaptics: boolean;
+  haptics: HapticPreferences;
   enableFacialExpression: boolean;
   enableAutoScene: boolean;
   saveHistoryToDb: boolean;

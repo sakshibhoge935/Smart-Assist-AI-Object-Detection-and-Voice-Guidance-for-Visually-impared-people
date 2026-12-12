@@ -172,7 +172,6 @@ function DestinationSuggestionsProvider({
         };
         if (biasLat !== null && biasLng !== null) {
           req['origin'] = { lat: biasLat, lng: biasLng };
-          req['locationBias'] = { lat: biasLat, lng: biasLng };
         }
 
         const res = await libRecord.AutocompleteSuggestion.fetchAutocompleteSuggestions(req);

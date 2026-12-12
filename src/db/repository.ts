@@ -1,8 +1,11 @@
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   detectionHistory,
+  emergencyContacts,
+  medicineScans,
   navigationHistory,
+  reminders,
   users,
   voiceAlerts,
 } from './schema.ts';
@@ -220,3 +223,160 @@ export async function clearHistoryForUser(userId: number) {
     throw new Error('Unable to clear stored history.', { cause: error });
   }
 }
+
+// --- Emergency Contacts (PDF Slide 16 & 17) ---
+export async function getEmergencyContactsForUid(uid: string) {
+  return await db
+    .select({
+      contactId: emergencyContacts.contactId,
+      name: emergencyContacts.name,
+      relationship: emergencyContacts.relationship,
+      phoneNumber: emergencyContacts.phoneNumber,
+      isPrimary: emergencyContacts.isPrimary,
+      createdAt: emergencyContacts.createdAt,
+    })
+    .from(emergencyContacts)
+    .innerJoin(users, eq(emergencyContacts.userId, users.userId))
+    .where(eq(users.uid, uid))
+    .orderBy(desc(emergencyContacts.isPrimary), desc(emergencyContacts.createdAt));
+}
+
+export async function addEmergencyContact(
+  userId: number,
+  input: { name: string; relationship: string; phoneNumber: string; isPrimary?: boolean },
+) {
+  if (input.isPrimary) {
+    await db
+      .update(emergencyContacts)
+      .set({ isPrimary: false })
+      .where(eq(emergencyContacts.userId, userId));
+  }
+  const result = await db
+    .insert(emergencyContacts)
+    .values({
+      userId,
+      name: input.name.trim().slice(0, 80),
+      relationship: (input.relationship.trim() || 'Family').slice(0, 40),
+      phoneNumber: input.phoneNumber.trim().slice(0, 30),
+      isPrimary: Boolean(input.isPrimary),
+    })
+    .returning();
+  return result[0];
+}
+
+export async function deleteEmergencyContact(userId: number, contactId: number) {
+  const deleted = await db
+    .delete(emergencyContacts)
+    .where(
+      and(
+        eq(emergencyContacts.userId, userId),
+        eq(emergencyContacts.contactId, contactId),
+      ),
+    )
+    .returning();
+  return deleted.length > 0;
+}
+
+// --- Reminders (PDF Slide 16) ---
+export async function getRemindersForUid(uid: string) {
+  return await db
+    .select({
+      reminderId: reminders.reminderId,
+      title: reminders.title,
+      dueAt: reminders.dueAt,
+      completed: reminders.completed,
+      createdAt: reminders.createdAt,
+    })
+    .from(reminders)
+    .innerJoin(users, eq(reminders.userId, users.userId))
+    .where(eq(users.uid, uid))
+    .orderBy(reminders.completed, desc(reminders.createdAt));
+}
+
+export async function createReminder(
+  userId: number,
+  title: string,
+  dueAt: Date | null,
+) {
+  const result = await db
+    .insert(reminders)
+    .values({
+      userId,
+      title: title.trim().slice(0, 200),
+      dueAt,
+      completed: false,
+    })
+    .returning();
+  return result[0];
+}
+
+export async function updateReminderCompleted(
+  userId: number,
+  reminderId: number,
+  completed: boolean,
+) {
+  const result = await db
+    .update(reminders)
+    .set({ completed })
+    .where(
+      and(eq(reminders.userId, userId), eq(reminders.reminderId, reminderId)),
+    )
+    .returning();
+  return result[0] ?? null;
+}
+
+export async function deleteReminder(userId: number, reminderId: number) {
+  const deleted = await db
+    .delete(reminders)
+    .where(and(eq(reminders.userId, userId), eq(reminders.reminderId, reminderId)))
+    .returning();
+  return deleted.length > 0;
+}
+
+export async function clearRemindersForUser(userId: number) {
+  await db.delete(reminders).where(eq(reminders.userId, userId));
+}
+
+// --- Medicine Scans (PDF Slide 16 & 17) ---
+export async function recordMedicineScan(
+  userId: number,
+  input: {
+    medicineName: string;
+    dosageInfo?: string | null;
+    expiryDate?: string | null;
+    usageSummary: string;
+    warnings?: string | null;
+  },
+) {
+  const result = await db
+    .insert(medicineScans)
+    .values({
+      userId,
+      medicineName: input.medicineName.slice(0, 140),
+      dosageInfo: input.dosageInfo ? input.dosageInfo.slice(0, 200) : null,
+      expiryDate: input.expiryDate ? input.expiryDate.slice(0, 80) : null,
+      usageSummary: input.usageSummary.slice(0, 500),
+      warnings: input.warnings ? input.warnings.slice(0, 400) : null,
+    })
+    .returning();
+  return result[0];
+}
+
+export async function getMedicineScansForUid(uid: string, limit = 25) {
+  return await db
+    .select({
+      scanId: medicineScans.scanId,
+      medicineName: medicineScans.medicineName,
+      dosageInfo: medicineScans.dosageInfo,
+      expiryDate: medicineScans.expiryDate,
+      usageSummary: medicineScans.usageSummary,
+      warnings: medicineScans.warnings,
+      scannedAt: medicineScans.scannedAt,
+    })
+    .from(medicineScans)
+    .innerJoin(users, eq(medicineScans.userId, users.userId))
+    .where(eq(users.uid, uid))
+    .orderBy(desc(medicineScans.scannedAt))
+    .limit(Math.max(1, Math.min(50, limit)));
+}
+

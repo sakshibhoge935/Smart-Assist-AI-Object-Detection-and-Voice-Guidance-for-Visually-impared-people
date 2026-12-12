@@ -1,5 +1,13 @@
 import { relations } from 'drizzle-orm';
-import { integer, pgTable, real, serial, text, timestamp } from 'drizzle-orm/pg-core';
+import {
+  boolean,
+  integer,
+  pgTable,
+  real,
+  serial,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
   userId: serial('user_id').primaryKey(),
@@ -46,10 +54,49 @@ export const navigationHistory = pgTable('navigation_history', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const emergencyContacts = pgTable('emergency_contacts', {
+  contactId: serial('contact_id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.userId, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(),
+  relationship: text('relationship').notNull().default('Family'),
+  phoneNumber: text('phone_number').notNull(),
+  isPrimary: boolean('is_primary').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const reminders = pgTable('reminders', {
+  reminderId: serial('reminder_id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.userId, { onDelete: 'cascade' })
+    .notNull(),
+  title: text('title').notNull(),
+  dueAt: timestamp('due_at'),
+  completed: boolean('completed').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const medicineScans = pgTable('medicine_scans', {
+  scanId: serial('scan_id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.userId, { onDelete: 'cascade' })
+    .notNull(),
+  medicineName: text('medicine_name').notNull(),
+  dosageInfo: text('dosage_info'),
+  expiryDate: text('expiry_date'),
+  usageSummary: text('usage_summary').notNull(),
+  warnings: text('warnings'),
+  scannedAt: timestamp('scanned_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   detections: many(detectionHistory),
   alerts: many(voiceAlerts),
   navigations: many(navigationHistory),
+  emergencyContacts: many(emergencyContacts),
+  reminders: many(reminders),
+  medicineScans: many(medicineScans),
 }));
 
 export const detectionHistoryRelations = relations(detectionHistory, ({ one }) => ({
@@ -69,6 +116,27 @@ export const voiceAlertsRelations = relations(voiceAlerts, ({ one }) => ({
 export const navigationHistoryRelations = relations(navigationHistory, ({ one }) => ({
   user: one(users, {
     fields: [navigationHistory.userId],
+    references: [users.userId],
+  }),
+}));
+
+export const emergencyContactsRelations = relations(emergencyContacts, ({ one }) => ({
+  user: one(users, {
+    fields: [emergencyContacts.userId],
+    references: [users.userId],
+  }),
+}));
+
+export const remindersRelations = relations(reminders, ({ one }) => ({
+  user: one(users, {
+    fields: [reminders.userId],
+    references: [users.userId],
+  }),
+}));
+
+export const medicineScansRelations = relations(medicineScans, ({ one }) => ({
+  user: one(users, {
+    fields: [medicineScans.userId],
     references: [users.userId],
   }),
 }));

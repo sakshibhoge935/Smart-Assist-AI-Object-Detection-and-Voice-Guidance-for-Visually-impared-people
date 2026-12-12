@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Banknote,
   Camera,
   CameraOff,
   Crosshair,
@@ -8,13 +9,23 @@ import {
   ImageUp,
   Mic,
   MicOff,
+  Pill,
   Play,
   RotateCcw,
   Square,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { ProcessingMode, TrackedDetection } from '../types/smartAssist.ts';
+import type {
+  ProcessingMode,
+  SupportedLanguage,
+  TrackedDetection,
+} from '../types/smartAssist.ts';
+import {
+  getTranslations,
+  translateObjectName,
+  translateProximity,
+} from '../i18n/translations.ts';
 
 interface WebcamStageProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -23,10 +34,13 @@ interface WebcamStageProps {
   isPrecisionScanning: boolean;
   isDescribing: boolean;
   isReadingText: boolean;
+  isScanningMedicine: boolean;
+  isScanningCurrency: boolean;
   isListening: boolean;
   voiceEnabled: boolean;
   isOnline: boolean;
   processingMode: ProcessingMode;
+  language: SupportedLanguage;
   cameraError: string | null;
   detections: TrackedDetection[];
   uploadedImageUrl: string | null;
@@ -36,6 +50,8 @@ interface WebcamStageProps {
   onPrecisionScan: () => void;
   onDescribeScene: () => void;
   onReadSignboard: () => void;
+  onIdentifyMedicine: () => void;
+  onIdentifyCurrency: () => void;
   onToggleVoiceCommand: () => void;
   onUploadImage: (file: File) => void;
   onClearUploadedImage: () => void;
@@ -66,10 +82,13 @@ export function WebcamStage({
   isPrecisionScanning,
   isDescribing,
   isReadingText,
+  isScanningMedicine,
+  isScanningCurrency,
   isListening,
   voiceEnabled,
   isOnline,
   processingMode,
+  language,
   cameraError,
   detections,
   uploadedImageUrl,
@@ -79,6 +98,8 @@ export function WebcamStage({
   onPrecisionScan,
   onDescribeScene,
   onReadSignboard,
+  onIdentifyMedicine,
+  onIdentifyCurrency,
   onToggleVoiceCommand,
   onUploadImage,
   onClearUploadedImage,
@@ -90,6 +111,7 @@ export function WebcamStage({
     width: 640,
     height: 480,
   });
+  const t = getTranslations(language);
 
   // Keep canvas coordinate dimensions synced with video metadata changes
   useEffect(() => {
@@ -198,16 +220,15 @@ export function WebcamStage({
       ctx.lineTo(x + w, y + h - cornerLen);
       ctx.stroke();
 
-      // 3. Concise, anti-collision label tag
-      const colorPrefix = det.dominantColor ? `${det.dominantColor} ` : '';
-      const capitalized =
-        `${colorPrefix}${det.objectName}`.replace(/^\w/, (c) => c.toUpperCase());
+      // 3. Concise, anti-collision localized label tag (never attaches skin/object colour prefixes)
+      const localizedName = translateObjectName(det.objectName, language);
+      const capitalized = localizedName.replace(/^[a-z]/, (c) => c.toUpperCase());
       const confPct = Math.round(det.confidence * 100);
       const distShort =
         det.metricReliable && det.approxMeters !== null
           ? `~${det.approxMeters}m`
-          : det.proximity;
-      const approachTag = det.isApproaching ? ' · Moving closer' : '';
+          : translateProximity(det.proximity, language);
+      const approachTag = det.isApproaching ? ` · ${t.movingCloser}` : '';
       const label = `${capitalized} ${confPct}% · ${distShort}${approachTag}`;
 
       ctx.font = `600 ${fontSize}px "Public Sans", system-ui, sans-serif`;
@@ -258,7 +279,7 @@ export function WebcamStage({
       ctx.textBaseline = 'middle';
       ctx.fillText(label, labelX + padX + 3 * scaleFactor, labelY + labelHeight / 2);
     }
-  }, [detections, isRunning, mediaDims, uploadedImageUrl, videoRef]);
+  }, [detections, isRunning, language, mediaDims, t.movingCloser, uploadedImageUrl, videoRef]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -269,9 +290,7 @@ export function WebcamStage({
   };
 
   const routerStatusText =
-    processingMode === 'edge_only' || !isOnline
-      ? 'Edge Local (Offline-Ready)'
-      : 'Hybrid Edge + Cloud Precision';
+    processingMode === 'edge_only' || !isOnline ? t.edgeLocal : t.hybridMode;
 
   return (
     <section
@@ -334,12 +353,10 @@ export function WebcamStage({
               )}
             </div>
             <h2 className="text-lg font-semibold text-white">
-              {cameraError ? 'Webcam Unavailable' : 'Camera Standby'}
+              {cameraError ? t.webcamUnavailable : t.cameraStandby}
             </h2>
             <p className="mt-2 max-w-md text-sm text-slate-300 leading-relaxed">
-              {cameraError
-                ? cameraError
-                : 'Select Start Smart Assist to activate Hybrid Edge + Cloud object detection, obstacle alerts, colour recognition, and voice guidance.'}
+              {cameraError ? cameraError : t.cameraStandbyDesc}
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
               <button
@@ -348,7 +365,7 @@ export function WebcamStage({
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Play className="h-4 w-4" aria-hidden="true" />
-                Start Smart Assist
+                {t.startSmartAssist}
               </button>
               <button
                 type="button"
@@ -356,7 +373,7 @@ export function WebcamStage({
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <ImageUp className="h-4 w-4" aria-hidden="true" />
-                Analyze Photo
+                {t.analyzePhoto}
               </button>
             </div>
           </div>
@@ -368,19 +385,20 @@ export function WebcamStage({
             <div className="flex items-center gap-2 min-w-0 truncate">
               <span className="font-medium">
                 {uploadedImageUrl
-                  ? 'Photo Precision Analysis'
+                  ? t.photoAnalysis
                   : isModelLoading
-                    ? 'Loading MobileNetV2 detector...'
+                    ? t.loadingDetector
                     : routerStatusText}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono-tabular">
-                {detections.length} {detections.length === 1 ? 'object' : 'objects'}
+                {detections.length}{' '}
+                {detections.length === 1 ? t.objectsSingular : t.objectsPlural}
               </span>
               {isPrecisionScanning && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-blue-300">Refining boxes...</span>
+                  <span className="text-blue-300">{t.refiningBoxes}</span>
                 </>
               )}
             </div>
@@ -390,7 +408,7 @@ export function WebcamStage({
                 onClick={onClearUploadedImage}
                 className="pointer-events-auto rounded-md bg-slate-900/90 border border-slate-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Return to Webcam
+                {t.returnToWebcam}
               </button>
             )}
           </div>
@@ -422,12 +440,12 @@ export function WebcamStage({
           {isRunning ? (
             <>
               <Square className="h-4 w-4" aria-hidden="true" />
-              Stop Assist
+              {t.stopAssist}
             </>
           ) : (
             <>
               <Play className="h-4 w-4" aria-hidden="true" />
-              Start Assist
+              {t.startAssist}
             </>
           )}
         </button>
@@ -445,12 +463,12 @@ export function WebcamStage({
           {voiceEnabled ? (
             <>
               <Volume2 className="h-4 w-4" aria-hidden="true" />
-              Voice On
+              {t.voiceOn}
             </>
           ) : (
             <>
               <VolumeX className="h-4 w-4" aria-hidden="true" />
-              Voice Off
+              {t.voiceOff}
             </>
           )}
         </button>
@@ -462,7 +480,7 @@ export function WebcamStage({
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 text-sm font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-500/20 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Crosshair className="h-4 w-4" aria-hidden="true" />
-          {isPrecisionScanning ? 'Scanning...' : 'Precision Scan'}
+          {isPrecisionScanning ? t.scanning : t.precisionScan}
         </button>
 
         <button
@@ -472,7 +490,7 @@ export function WebcamStage({
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Eye className="h-4 w-4" aria-hidden="true" />
-          {isDescribing ? 'Analyzing...' : 'Describe Scene'}
+          {isDescribing ? t.analyzing : t.describeScene}
         </button>
 
         <button
@@ -482,7 +500,27 @@ export function WebcamStage({
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <FileText className="h-4 w-4" aria-hidden="true" />
-          {isReadingText ? 'Reading...' : 'Read Signboard'}
+          {isReadingText ? t.reading : t.readText}
+        </button>
+
+        <button
+          type="button"
+          onClick={onIdentifyMedicine}
+          disabled={isScanningMedicine || (!isRunning && !uploadedImageUrl)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Pill className="h-4 w-4" aria-hidden="true" />
+          {isScanningMedicine ? t.scanning : t.medicine}
+        </button>
+
+        <button
+          type="button"
+          onClick={onIdentifyCurrency}
+          disabled={isScanningCurrency || (!isRunning && !uploadedImageUrl)}
+          className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Banknote className="h-4 w-4" aria-hidden="true" />
+          {isScanningCurrency ? t.counting : t.currency}
         </button>
 
         <button
@@ -498,12 +536,12 @@ export function WebcamStage({
           {isListening ? (
             <>
               <MicOff className="h-4 w-4" aria-hidden="true" />
-              Listening...
+              {t.listening}...
             </>
           ) : (
             <>
               <Mic className="h-4 w-4" aria-hidden="true" />
-              Voice Command
+              {t.voiceCommand}
             </>
           )}
         </button>
@@ -514,7 +552,7 @@ export function WebcamStage({
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          Repeat Last
+          {t.repeatLast}
         </button>
 
         <button
@@ -523,7 +561,7 @@ export function WebcamStage({
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-sm font-medium text-slate-900 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer ml-auto"
         >
           <ImageUp className="h-4 w-4" aria-hidden="true" />
-          Test Photo
+          {t.testPhoto}
         </button>
       </div>
     </section>

@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { LogIn, RefreshCw, Search, Trash2 } from 'lucide-react';
-import type { HistoryPayload } from '../types/smartAssist.ts';
+import type { HistoryPayload, SupportedLanguage } from '../types/smartAssist.ts';
+import { getTranslations, translateObjectName } from '../i18n/translations.ts';
 
 interface HistoryPanelProps {
+  language: SupportedLanguage;
   isAuthenticated: boolean;
   isLoading: boolean;
   error: string | null;
@@ -38,6 +40,7 @@ const PRIORITY_LABEL: Record<number, string> = {
 };
 
 export function HistoryPanel({
+  language,
   isAuthenticated,
   isLoading,
   error,
@@ -50,6 +53,7 @@ export function HistoryPanel({
   const [activeTab, setActiveTab] = useState<HistoryTab>('detections');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const t = getTranslations(language);
 
   const query = searchQuery.trim().toLowerCase();
 
@@ -59,7 +63,6 @@ export function HistoryPanel({
       (d) =>
         d.objectName.toLowerCase().includes(query) ||
         d.direction.toLowerCase().includes(query) ||
-        (d.dominantColor ?? '').toLowerCase().includes(query) ||
         d.estimatedDistance.toLowerCase().includes(query),
     );
   }, [history.detections, query]);
@@ -85,7 +88,7 @@ export function HistoryPanel({
     return (
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center max-w-xl mx-auto my-8">
         <h2 className="text-xl font-semibold text-slate-900 dark:text-white">
-          Sign in to View Saved History
+          {t.signInHistoryTitle}
         </h2>
         <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
           Sign in with your Google account to save and review your detection logs, voice alert timeline, and walking navigation history securely across sessions.
@@ -96,7 +99,7 @@ export function HistoryPanel({
           className="mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <LogIn className="h-4 w-4" aria-hidden="true" />
-          Sign in with Google
+          {t.signInGoogle}
         </button>
       </section>
     );
@@ -108,7 +111,7 @@ export function HistoryPanel({
       <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-            Activity &amp; Detection History
+            {t.historyTitle}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {saveHistoryEnabled
@@ -143,7 +146,7 @@ export function HistoryPanel({
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-1.5 text-sm font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
-            Refresh
+            {t.refresh}
           </button>
 
           {!confirmClear ? (
@@ -153,7 +156,7 @@ export function HistoryPanel({
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-1.5 text-sm font-medium text-red-700 dark:text-red-300 hover:bg-red-500/20 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Trash2 className="h-4 w-4" aria-hidden="true" />
-              Clear All
+              {t.clearAll}
             </button>
           ) : (
             <div className="flex items-center gap-2">
@@ -183,9 +186,9 @@ export function HistoryPanel({
       <div className="px-5 pt-4 flex items-center gap-1 border-b border-slate-200 dark:border-slate-800">
         {(
           [
-            ['detections', `Detections (${history.detections.length})`],
-            ['alerts', `Voice Alerts (${history.alerts.length})`],
-            ['navigation', `Navigation (${history.navigations.length})`],
+            ['detections', `${t.tabDetections} (${history.detections.length})`],
+            ['alerts', `${t.tabAlerts} (${history.alerts.length})`],
+            ['navigation', `${t.tabNavigation} (${history.navigations.length})`],
           ] as const
         ).map(([tabKey, label]) => (
           <button
@@ -232,12 +235,11 @@ export function HistoryPanel({
             <table className="w-full text-left text-sm">
               <thead className="border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
                 <tr>
-                  <th className="py-3 px-5 font-medium">Object</th>
-                  <th className="py-3 px-4 font-medium">Colour</th>
-                  <th className="py-3 px-4 font-medium">Direction</th>
-                  <th className="py-3 px-4 font-medium">Proximity / Distance</th>
-                  <th className="py-3 px-4 font-medium text-right">Confidence</th>
-                  <th className="py-3 px-5 font-medium text-right">Detected At</th>
+                  <th className="py-3 px-5 font-medium">{t.colObject}</th>
+                  <th className="py-3 px-4 font-medium">{t.colZone}</th>
+                  <th className="py-3 px-4 font-medium">{t.colProximity}</th>
+                  <th className="py-3 px-4 font-medium text-right">{t.colConf}</th>
+                  <th className="py-3 px-5 font-medium text-right">Time</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -247,10 +249,7 @@ export function HistoryPanel({
                     className="hover:bg-slate-50 dark:hover:bg-slate-800/40"
                   >
                     <td className="py-2.5 px-5 font-medium text-slate-900 dark:text-slate-100 capitalize">
-                      {row.objectName}
-                    </td>
-                    <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300 capitalize">
-                      {row.dominantColor ?? 'Unclear'}
+                      {translateObjectName(row.objectName, language)}
                     </td>
                     <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300 capitalize">
                       {row.direction}

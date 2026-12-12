@@ -4,15 +4,25 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
+  addEmergencyContact,
   clearHistoryForUser,
+  clearRemindersForUser,
+  createReminder,
+  deleteEmergencyContact,
+  deleteReminder,
+  getEmergencyContactsForUid,
+  getMedicineScansForUid,
   getOrCreateUser,
   getRecentDetectionsForUid,
   getRecentNavigationsForUid,
   getRecentVoiceAlertsForUid,
+  getRemindersForUid,
   recordDetections,
+  recordMedicineScan,
   recordNavigationSession,
   recordVoiceAlert,
   updateNavigationStatus,
+  updateReminderCompleted,
   updateUserHomeAddress,
   type DetectionInsertInput,
 } from './src/db/repository.ts';
@@ -21,8 +31,12 @@ import {
   analyzeSceneFrame,
   detectObjectsWithGemini,
   extractReadableTextFromFrame,
+  identifyCurrencyFromFrame,
+  identifyMedicineFromFrame,
+  parseGeminiHttpError,
   parseVoiceCommandWithGemini,
 } from './src/server/geminiVision.ts';
+import type { SupportedLanguage } from './src/types/smartAssist.ts';
 
 dotenv.config();
 
@@ -30,6 +44,18 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_LANGUAGES = new Set<SupportedLanguage>([
+  'en-IN',
+  'hi-IN',
+  'mr-IN',
+  'ta-IN',
+  'te-IN',
+  'kn-IN',
+  'gu-IN',
+  'bn-IN',
+  'es-ES',
+  'fr-FR',
+]);
 const MAX_BASE64_LENGTH = 5 * 1024 * 1024; // ~3.7MB image
 
 interface RuntimeAssistStatus {
@@ -45,6 +71,13 @@ const runtimeStatus: RuntimeAssistStatus = {
   activeNavigationDestination: null,
   activeNavigationId: null,
 };
+
+function parseLanguage(raw: unknown): SupportedLanguage {
+  if (typeof raw === 'string' && ALLOWED_LANGUAGES.has(raw as SupportedLanguage)) {
+    return raw as SupportedLanguage;
+  }
+  return 'en-IN';
+}
 
 function validateImagePayload(body: unknown): {
   imageBase64: string;
@@ -62,7 +95,6 @@ function validateImagePayload(body: unknown): {
       ? (rawMime as 'image/jpeg' | 'image/png' | 'image/webp')
       : 'image/jpeg';
 
-  // Strip optional data URI prefix safely
   const cleaned = rawImage.includes(',') ? rawImage.split(',')[1] ?? '' : rawImage;
   if (!cleaned || cleaned.length > MAX_BASE64_LENGTH) return null;
   return { imageBase64: cleaned, mimeType };
@@ -111,15 +143,15 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       console.error('Cloud 2D object detection failed:', error);
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Unable to run cloud object detection right now.';
-      res.status(502).json({ error: message });
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to run cloud object detection right now.',
+      );
+      res.status(status).json({ error: message });
     }
   });
 
-  // --- Module 2, 5, 6, 7, 8: Detailed Multimodal Scene Understanding ---
+  // --- Detailed Multimodal Scene Understanding ---
   app.post('/api/describe', async (req, res) => {
     const validated = validateImagePayload(req.body);
     if (!validated) {
@@ -138,6 +170,7 @@ async function startServer() {
       typeof body['detectedObjectsSummary'] === 'string'
         ? body['detectedObjectsSummary'].slice(0, 500)
         : undefined;
+    const language = parseLanguage(body['language']);
 
     try {
       const result = await analyzeSceneFrame({
@@ -146,17 +179,20 @@ async function startServer() {
         includeFacialExpression,
         focusMode,
         detectedObjectsSummary,
+        language,
       });
       res.json(result);
     } catch (error) {
       console.error('Scene description failed:', error);
-      const message =
-        error instanceof Error ? error.message : 'Unable to analyze camera scene right now.';
-      res.status(502).json({ error: message });
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to analyze camera scene right now.',
+      );
+      res.status(status).json({ error: message });
     }
   });
 
-  // --- Module 8: Dedicated Signboard & Bus Route OCR ---
+  // --- Dedicated Signboard & Bus Route OCR ---
   app.post('/api/ocr', async (req, res) => {
     const validated = validateImagePayload(req.body);
     if (!validated) {
@@ -164,21 +200,77 @@ async function startServer() {
       return;
     }
 
+    const language = parseLanguage((req.body as Record<string, unknown>)['language']);
     try {
       const result = await extractReadableTextFromFrame(
         validated.imageBase64,
         validated.mimeType,
+        language,
       );
       res.json(result);
     } catch (error) {
       console.error('OCR extraction failed:', error);
-      const message =
-        error instanceof Error ? error.message : 'Unable to read text from the camera view.';
-      res.status(502).json({ error: message });
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to read text from the camera view.',
+      );
+      res.status(status).json({ error: message });
     }
   });
 
-  // --- Module 10: Voice Command Intent Processing ---
+  // --- PDF Module 4: Medicine Label & Expiry Recognition ---
+  app.post('/api/medicine', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    const language = parseLanguage((req.body as Record<string, unknown>)['language']);
+    try {
+      const result = await identifyMedicineFromFrame(
+        validated.imageBase64,
+        validated.mimeType,
+        language,
+      );
+      res.json(result);
+    } catch (error) {
+      console.error('Medicine recognition failed:', error);
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to identify medicine right now.',
+      );
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- PDF Module 4: Currency Note & Coin Recognition ---
+  app.post('/api/currency', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    const language = parseLanguage((req.body as Record<string, unknown>)['language']);
+    try {
+      const result = await identifyCurrencyFromFrame(
+        validated.imageBase64,
+        validated.mimeType,
+        language,
+      );
+      res.json(result);
+    } catch (error) {
+      console.error('Currency recognition failed:', error);
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Unable to identify currency right now.',
+      );
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Voice Command Intent Processing (Full-App Voice Control) ---
   app.post('/api/voice-command', async (req, res) => {
     const transcript =
       typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
@@ -186,18 +278,18 @@ async function startServer() {
       res.status(400).json({ error: 'Voice command transcript is required.' });
       return;
     }
+    const language = parseLanguage(req.body?.language);
 
     try {
-      const result = await parseVoiceCommandWithGemini(transcript);
+      const result = await parseVoiceCommandWithGemini(transcript, language);
       res.json(result);
     } catch (error) {
       console.error('Voice command parsing failed:', error);
-      res.status(502).json({
-        error:
-          error instanceof Error
-            ? error.message
-            : 'Could not process voice command right now.',
-      });
+      const { status, message } = parseGeminiHttpError(
+        error,
+        'Could not process voice command right now.',
+      );
+      res.status(status).json({ error: message });
     }
   });
 
@@ -240,7 +332,218 @@ async function startServer() {
     }
   });
 
-  // --- Module 12: PostgreSQL Detection History ---
+  // --- Emergency Contacts CRUD (PDF Slide 16 & 17) ---
+  app.get('/api/emergency-contacts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      await getOrCreateUser(uid, req.user!.email ?? '', req.user!.name as string | undefined);
+      const contacts = await getEmergencyContactsForUid(uid);
+      res.json({ contacts });
+    } catch (error) {
+      console.error('Fetching emergency contacts failed:', error);
+      res.status(500).json({ error: 'Unable to load emergency contacts.' });
+    }
+  });
+
+  app.post('/api/emergency-contacts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const relationship =
+        typeof req.body?.relationship === 'string' ? req.body.relationship.trim() : 'Family';
+      const phoneNumber =
+        typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber.trim() : '';
+      const isPrimary = Boolean(req.body?.isPrimary);
+
+      if (!name || !phoneNumber) {
+        res.status(400).json({ error: 'Contact name and phone number are required.' });
+        return;
+      }
+
+      const contact = await addEmergencyContact(user.userId, {
+        name,
+        relationship,
+        phoneNumber,
+        isPrimary,
+      });
+      res.status(201).json({ contact });
+    } catch (error) {
+      console.error('Saving emergency contact failed:', error);
+      res.status(500).json({ error: 'Unable to save emergency contact.' });
+    }
+  });
+
+  app.delete('/api/emergency-contacts/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const contactId = Number(req.params['id']);
+      if (!Number.isInteger(contactId) || contactId <= 0) {
+        res.status(400).json({ error: 'Invalid contact ID.' });
+        return;
+      }
+      const deleted = await deleteEmergencyContact(user.userId, contactId);
+      res.json({ deleted });
+    } catch (error) {
+      console.error('Deleting emergency contact failed:', error);
+      res.status(500).json({ error: 'Unable to delete emergency contact.' });
+    }
+  });
+
+  // --- Reminders CRUD (PDF Slide 16) ---
+  app.get('/api/reminders', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      await getOrCreateUser(uid, req.user!.email ?? '', req.user!.name as string | undefined);
+      const items = await getRemindersForUid(uid);
+      res.json({ reminders: items });
+    } catch (error) {
+      console.error('Fetching reminders failed:', error);
+      res.status(500).json({ error: 'Unable to load reminders.' });
+    }
+  });
+
+  app.post('/api/reminders', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      if (!title) {
+        res.status(400).json({ error: 'Reminder title is required.' });
+        return;
+      }
+      const rawDue = req.body?.dueAt;
+      const parsedDue =
+        typeof rawDue === 'string' && !Number.isNaN(Date.parse(rawDue))
+          ? new Date(rawDue)
+          : null;
+      const reminder = await createReminder(user.userId, title, parsedDue);
+      res.status(201).json({ reminder });
+    } catch (error) {
+      console.error('Creating reminder failed:', error);
+      res.status(500).json({ error: 'Unable to save reminder.' });
+    }
+  });
+
+  app.patch('/api/reminders/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const reminderId = Number(req.params['id']);
+      if (!Number.isInteger(reminderId) || reminderId <= 0) {
+        res.status(400).json({ error: 'Invalid reminder ID.' });
+        return;
+      }
+      const updated = await updateReminderCompleted(
+        user.userId,
+        reminderId,
+        Boolean(req.body?.completed),
+      );
+      res.json({ reminder: updated });
+    } catch (error) {
+      console.error('Updating reminder failed:', error);
+      res.status(500).json({ error: 'Unable to update reminder.' });
+    }
+  });
+
+  app.delete('/api/reminders/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const reminderId = Number(req.params['id']);
+      if (!Number.isInteger(reminderId) || reminderId <= 0) {
+        res.status(400).json({ error: 'Invalid reminder ID.' });
+        return;
+      }
+      const deleted = await deleteReminder(user.userId, reminderId);
+      res.json({ deleted });
+    } catch (error) {
+      console.error('Deleting reminder failed:', error);
+      res.status(500).json({ error: 'Unable to delete reminder.' });
+    }
+  });
+
+  app.delete('/api/reminders', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      await clearRemindersForUser(user.userId);
+      res.json({ cleared: true });
+    } catch (error) {
+      console.error('Clearing reminders failed:', error);
+      res.status(500).json({ error: 'Unable to clear reminders.' });
+    }
+  });
+
+  // --- Medicine Scans Persistence (PDF Slide 17) ---
+  app.get('/api/medicine-scans', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      await getOrCreateUser(uid, req.user!.email ?? '', req.user!.name as string | undefined);
+      const scans = await getMedicineScansForUid(uid, 25);
+      res.json({ scans });
+    } catch (error) {
+      console.error('Fetching medicine scans failed:', error);
+      res.status(500).json({ error: 'Unable to load medicine scans.' });
+    }
+  });
+
+  app.post('/api/medicine-scans', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const user = await getOrCreateUser(
+        uid,
+        req.user!.email ?? '',
+        req.user!.name as string | undefined,
+      );
+      const medicineName =
+        typeof req.body?.medicineName === 'string' ? req.body.medicineName.trim() : '';
+      const usageSummary =
+        typeof req.body?.usageSummary === 'string' ? req.body.usageSummary.trim() : '';
+      if (!medicineName) {
+        res.status(400).json({ error: 'medicineName is required.' });
+        return;
+      }
+      const saved = await recordMedicineScan(user.userId, {
+        medicineName,
+        dosageInfo: typeof req.body?.dosageInfo === 'string' ? req.body.dosageInfo : null,
+        expiryDate: typeof req.body?.expiryDate === 'string' ? req.body.expiryDate : null,
+        usageSummary: usageSummary || 'Scanned medicine label',
+        warnings: typeof req.body?.warnings === 'string' ? req.body.warnings : null,
+      });
+      res.status(201).json({ scan: saved });
+    } catch (error) {
+      console.error('Saving medicine scan failed:', error);
+      res.status(500).json({ error: 'Unable to save medicine scan.' });
+    }
+  });
+
+  // --- PostgreSQL Detection History ---
   app.get('/api/detections', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user!.uid;
@@ -284,7 +587,7 @@ async function startServer() {
     }
   });
 
-  // --- Module 12: PostgreSQL Voice Alerts ---
+  // --- PostgreSQL Voice Alerts ---
   app.get('/api/alerts', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user!.uid;
@@ -319,7 +622,7 @@ async function startServer() {
     }
   });
 
-  // --- Module 11 & 12: Navigation Session Persistence ---
+  // --- Navigation Session Persistence ---
   app.post('/api/navigation/start', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user!.uid;

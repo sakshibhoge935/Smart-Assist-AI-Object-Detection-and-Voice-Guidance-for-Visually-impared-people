@@ -5,9 +5,10 @@ import type {
   DirectionZone,
   HazardSeverity,
   ProximityBand,
+  SupportedLanguage,
   TrackedDetection,
 } from '../types/smartAssist.ts';
-import { extractDominantColor } from './colorAnalysis.ts';
+import { formatTrackerAlert } from '../i18n/translations.ts';
 import { estimateObjectSpatialInfo } from './distanceEstimator.ts';
 
 export interface RawDetection {
@@ -41,6 +42,7 @@ export interface HazardAlertCandidate {
   source: 'hazard' | 'detection';
   direction: DirectionZone;
   severity: HazardSeverity;
+  proximity: ProximityBand;
   trackId: number;
 }
 
@@ -87,16 +89,6 @@ function computeIoU(
   return unionArea > 0 ? interArea / unionArea : 0;
 }
 
-function directionPhrase(dir: DirectionZone): string {
-  if (dir === 'left') return 'on your left';
-  if (dir === 'right') return 'on your right';
-  return 'in front of you';
-}
-
-function articleFor(word: string): string {
-  return /^[aeiou]/i.test(word) ? 'an' : 'a';
-}
-
 export class MultiFrameObjectTracker {
   private tracks: InternalTrack[] = [];
   private nextTrackId = 1;
@@ -117,6 +109,7 @@ export class MultiFrameObjectTracker {
     cloudObjects: CloudDetectedObject[],
     frameWidth: number,
     frameHeight: number,
+    language: SupportedLanguage = 'en-IN',
     now = Date.now(),
   ): {
     detections: TrackedDetection[];
@@ -166,7 +159,7 @@ export class MultiFrameObjectTracker {
         track.source = 'fused';
         track.lastSeenAt = now;
         track.framesSeen += 1;
-        track.dominantColor = obj.dominantColor ?? track.dominantColor;
+        track.dominantColor = null;
         track.cloudProximity = obj.proximity;
         track.cloudMeters = obj.approxMeters;
         track.cloudHazard = obj.hazardLevel;
@@ -183,7 +176,7 @@ export class MultiFrameObjectTracker {
           lastSeenAt: now,
           framesSeen: 2, // Cloud precision detections are already vetted
           areaHistory: [{ time: now, area }],
-          dominantColor: obj.dominantColor,
+          dominantColor: null,
           lastColorAt: now,
           lastAnnouncedAt: 0,
           lastAnnouncedProximity: null,
@@ -211,8 +204,15 @@ export class MultiFrameObjectTracker {
           source: 'hazard',
           direction,
           severity: 'critical',
+          proximity: obj.proximity,
           trackId: track.trackId,
-          message: `Warning! A ${obj.objectName} is very close ${directionPhrase(direction)}.`,
+          message: formatTrackerAlert(
+            'critical_close',
+            obj.objectName,
+            direction,
+            obj.approxMeters,
+            language,
+          ),
         });
       } else if (
         (obj.objectName.includes('stair') ||
@@ -226,8 +226,15 @@ export class MultiFrameObjectTracker {
           source: 'hazard',
           direction,
           severity: 'warning',
+          proximity: obj.proximity,
           trackId: track.trackId,
-          message: `Caution! ${obj.objectName} detected ${directionPhrase(direction)}. Proceed carefully.`,
+          message: formatTrackerAlert(
+            'stairs_hazard',
+            obj.objectName,
+            direction,
+            obj.approxMeters,
+            language,
+          ),
         });
       }
     }
@@ -239,9 +246,10 @@ export class MultiFrameObjectTracker {
 
   update(
     rawDetections: RawDetection[],
-    ctx: CanvasRenderingContext2D | null,
+    _ctx: CanvasRenderingContext2D | null,
     frameWidth: number,
     frameHeight: number,
+    language: SupportedLanguage = 'en-IN',
     now = Date.now(),
   ): {
     detections: TrackedDetection[];
@@ -318,14 +326,6 @@ export class MultiFrameObjectTracker {
         this.tracks.push(track);
         matchedTrackIds.add(track.trackId);
       }
-
-      if (ctx && (track.dominantColor === null || now - track.lastColorAt > 1400)) {
-        const extracted = extractDominantColor(ctx, track.bbox, frameWidth, frameHeight);
-        if (extracted) {
-          track.dominantColor = extracted;
-        }
-        track.lastColorAt = now;
-      }
     }
 
     // Prune stale tracks (Edge tracks expire after 1.5s; Cloud-only tracks live up to 4.5s between cloud refreshes)
@@ -358,20 +358,33 @@ export class MultiFrameObjectTracker {
           source: 'hazard',
           direction: det.direction,
           severity: 'critical',
+          proximity: det.proximity,
           trackId: track.trackId,
-          message: `Warning! A ${det.objectName} is very close in front of you.`,
+          message: formatTrackerAlert(
+            'critical_close',
+            det.objectName,
+            det.direction,
+            det.metricReliable ? det.approxMeters : null,
+            language,
+          ),
         });
       } else if (isVehicle && det.isApproaching && msSinceAnnounced > 6500) {
         track.lastAnnouncedAt = now;
         track.lastAnnouncedProximity = det.proximity;
-        const colorPart = det.dominantColor ? `${det.dominantColor} ` : '';
         alertCandidates.push({
           priority: 2,
           source: 'hazard',
           direction: det.direction,
           severity: 'warning',
+          proximity: det.proximity,
           trackId: track.trackId,
-          message: `Caution! ${articleFor(colorPart || det.objectName)} ${colorPart}${det.objectName} appears to be approaching from your ${det.direction === 'ahead' ? 'front' : det.direction}. Stop and check traffic.`,
+          message: formatTrackerAlert(
+            'vehicle_approaching',
+            det.objectName,
+            det.direction,
+            det.metricReliable ? det.approxMeters : null,
+            language,
+          ),
         });
       } else if (det.objectName === 'traffic light' && msSinceAnnounced > 14000) {
         track.lastAnnouncedAt = now;
@@ -381,8 +394,15 @@ export class MultiFrameObjectTracker {
           source: 'hazard',
           direction: det.direction,
           severity: 'warning',
+          proximity: det.proximity,
           trackId: track.trackId,
-          message: 'A traffic light is visible ahead. Stop and check traffic before crossing.',
+          message: formatTrackerAlert(
+            'traffic_light',
+            det.objectName,
+            det.direction,
+            null,
+            language,
+          ),
         });
       } else if (
         det.hazardLevel === 'caution' &&
@@ -392,34 +412,38 @@ export class MultiFrameObjectTracker {
       ) {
         track.lastAnnouncedAt = now;
         track.lastAnnouncedProximity = det.proximity;
-        const distNote =
-          det.metricReliable && det.approxMeters !== null
-            ? ` approximately ${det.approxMeters} metres ahead`
-            : ' ahead of you';
         alertCandidates.push({
           priority: 3,
           source: 'hazard',
           direction: det.direction,
           severity: 'caution',
+          proximity: det.proximity,
           trackId: track.trackId,
-          message: `Please slow down. A ${det.objectName} is${distNote}.`,
+          message: formatTrackerAlert(
+            'obstacle_slow',
+            det.objectName,
+            det.direction,
+            det.metricReliable ? det.approxMeters : null,
+            language,
+          ),
         });
       } else if (track.lastAnnouncedAt === 0 && det.confidence >= 0.6) {
         track.lastAnnouncedAt = now;
         track.lastAnnouncedProximity = det.proximity;
-        const colorPart = det.dominantColor ? `${det.dominantColor} ` : '';
-        const phrase = `${articleFor(colorPart || det.objectName)} ${colorPart}${det.objectName}`;
-        const distanceSuffix =
-          det.metricReliable && det.approxMeters !== null
-            ? `, approximately ${det.approxMeters} metres away`
-            : '';
         alertCandidates.push({
           priority: det.objectName === 'person' ? 5 : 6,
           source: 'detection',
           direction: det.direction,
           severity: det.hazardLevel,
+          proximity: det.proximity,
           trackId: track.trackId,
-          message: `There is ${phrase} ${directionPhrase(det.direction)}${distanceSuffix}.`,
+          message: formatTrackerAlert(
+            'object_detected',
+            det.objectName,
+            det.direction,
+            det.metricReliable ? det.approxMeters : null,
+            language,
+          ),
         });
       }
     }
