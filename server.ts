@@ -19,6 +19,7 @@ import {
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   analyzeSceneFrame,
+  detectObjectsWithGemini,
   extractReadableTextFromFrame,
   parseVoiceCommandWithGemini,
 } from './src/server/geminiVision.ts';
@@ -92,6 +93,30 @@ async function startServer() {
     runtimeStatus.active = false;
     runtimeStatus.startedAt = null;
     res.json({ status: 'stopped' });
+  });
+
+  // --- Cloud Precision 2D Object Detection (Hybrid Edge + Cloud Router) ---
+  app.post('/api/detect-objects', async (req, res) => {
+    const validated = validateImagePayload(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'A valid camera frame image is required.' });
+      return;
+    }
+
+    try {
+      const result = await detectObjectsWithGemini(
+        validated.imageBase64,
+        validated.mimeType,
+      );
+      res.json(result);
+    } catch (error) {
+      console.error('Cloud 2D object detection failed:', error);
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Unable to run cloud object detection right now.';
+      res.status(502).json({ error: message });
+    }
   });
 
   // --- Module 2, 5, 6, 7, 8: Detailed Multimodal Scene Understanding ---

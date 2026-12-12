@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
 import { VoiceGuidanceEngine } from './assistance/voiceEngine.ts';
+import { SpatialAudioEngine } from './assistance/spatialAudio.ts';
 import {
   createSpeechRecognitionController,
   isSpeechRecognitionSupported,
@@ -29,6 +30,7 @@ import type {
   ActiveNavigationRoute,
   AlertPriority,
   AlertSource,
+  CloudDetectionResponse,
   HistoryPayload,
   OcrResult,
   SceneAnalysisResult,
@@ -41,9 +43,11 @@ import type {
 type AppView = 'vision' | 'navigation' | 'history' | 'settings';
 
 const DEFAULT_SETTINGS: SmartAssistSettings = {
-  confidenceThreshold: 0.48,
-  detectionIntervalMs: 350,
+  confidenceThreshold: 0.45,
+  detectionIntervalMs: 320,
   autoSceneIntervalSec: 25,
+  processingMode: 'hybrid',
+  enableSpatialAudio: true,
   enableFacialExpression: false,
   enableAutoScene: false,
   saveHistoryToDb: true,
@@ -52,7 +56,7 @@ const DEFAULT_SETTINGS: SmartAssistSettings = {
   speechVolume: 1.0,
 };
 
-const SETTINGS_STORAGE_KEY = 'smart_assist_settings_v1';
+const SETTINGS_STORAGE_KEY = 'smart_assist_settings_v2';
 const HOME_STORAGE_KEY = 'smart_assist_home_address_v1';
 const THEME_STORAGE_KEY = 'smart_assist_theme_v1';
 
@@ -78,8 +82,11 @@ function loadSavedSettings(): SmartAssistSettings {
 }
 
 export default function App() {
-  // --- Navigation & Theme ---
+  // --- Navigation, Network & Theme ---
   const [activeView, setActiveView] = useState<AppView>('vision');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
   const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -109,6 +116,7 @@ export default function App() {
   // --- Live Vision State ---
   const [isRunning, setIsRunning] = useState(false);
   const [isModelLoading, setIsModelLoading] = useState(false);
+  const [isPrecisionScanning, setIsPrecisionScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [detections, setDetections] = useState<TrackedDetection[]>([]);
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
@@ -142,12 +150,13 @@ export default function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
-  // --- Refs for real-time loops without stale closures ---
+  // --- Refs ---
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const trackerRef = useRef(new MultiFrameObjectTracker());
   const voiceEngineRef = useRef(new VoiceGuidanceEngine());
+  const spatialAudioRef = useRef(new SpatialAudioEngine());
   const speechControllerRef = useRef<ReturnType<
     typeof createSpeechRecognitionController
   > | null>(null);
@@ -156,15 +165,25 @@ export default function App() {
   const userRef = useRef(user);
   const detectionsRef = useRef(detections);
   const isRunningRef = useRef(isRunning);
+  const isOnlineRef = useRef(isOnline);
   const uploadedUrlRef = useRef(uploadedImageUrl);
-  const uploadedFileDataRef = useRef<string | null>(null);
+  const uploadedFileDataRef = useRef<{
+    base64: string;
+    naturalWidth: number;
+    naturalHeight: number;
+  } | null>(null);
   const lastDbPersistAtRef = useRef<number>(0);
+  const precisionInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     settingsRef.current = settings;
     voiceEngineRef.current.configure({
       enabled: settings.voiceEnabled,
       rate: settings.speechRate,
+      volume: settings.speechVolume,
+    });
+    spatialAudioRef.current.configure({
+      enabled: settings.enableSpatialAudio && settings.voiceEnabled,
       volume: settings.speechVolume,
     });
     try {
@@ -187,8 +206,24 @@ export default function App() {
   }, [isRunning]);
 
   useEffect(() => {
+    isOnlineRef.current = isOnline;
+  }, [isOnline]);
+
+  useEffect(() => {
     uploadedUrlRef.current = uploadedImageUrl;
   }, [uploadedImageUrl]);
+
+  // Monitor browser online/offline state for Dynamic Edge/Cloud Router
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   // Apply Tailwind v4 .dark class on <html>
   useEffect(() => {
@@ -214,7 +249,6 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Speak helper + PostgreSQL alert logging
   const speak = useCallback(
     (
       message: string,
@@ -247,7 +281,6 @@ export default function App() {
     });
   }, []);
 
-  // Load PostgreSQL history when authenticated
   const fetchHistory = useCallback(async () => {
     if (!userRef.current) return;
     setHistoryLoading(true);
@@ -269,7 +302,6 @@ export default function App() {
     }
   }, []);
 
-  // Subscribe to Firebase Auth state and sync profile / Home address
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setUser(nextUser);
@@ -339,13 +371,19 @@ export default function App() {
     }
   }, []);
 
-  // Capture JPEG base64 frame from either active webcam or uploaded test photo
-  const captureCurrentFrameBase64 = useCallback((): {
+  const captureCurrentFrame = useCallback((): {
     imageBase64: string;
     mimeType: 'image/jpeg';
+    frameWidth: number;
+    frameHeight: number;
   } | null => {
     if (uploadedUrlRef.current && uploadedFileDataRef.current) {
-      return { imageBase64: uploadedFileDataRef.current, mimeType: 'image/jpeg' };
+      return {
+        imageBase64: uploadedFileDataRef.current.base64,
+        mimeType: 'image/jpeg',
+        frameWidth: uploadedFileDataRef.current.naturalWidth,
+        frameHeight: uploadedFileDataRef.current.naturalHeight,
+      };
     }
 
     const video = videoRef.current;
@@ -366,8 +404,81 @@ export default function App() {
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
     const base64 = dataUrl.split(',')[1] ?? '';
-    return base64 ? { imageBase64: base64, mimeType: 'image/jpeg' } : null;
+    return base64
+      ? {
+          imageBase64: base64,
+          mimeType: 'image/jpeg',
+          frameWidth: video.videoWidth,
+          frameHeight: video.videoHeight,
+        }
+      : null;
   }, []);
+
+  // --- Cloud Precision 2D Object Detection (Hybrid Edge + Cloud Fusion) ---
+  const runCloudPrecisionScan = useCallback(
+    async (announceSummary = false) => {
+      if (precisionInFlightRef.current || !isOnlineRef.current) return;
+      const frame = captureCurrentFrame();
+      if (!frame) return;
+
+      precisionInFlightRef.current = true;
+      setIsPrecisionScanning(true);
+      try {
+        const res = await fetch('/api/detect-objects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: frame.imageBase64,
+            mimeType: frame.mimeType,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Precision object scan unavailable.');
+        }
+
+        const payload = (await res.json()) as CloudDetectionResponse;
+        const { detections: fused, alertCandidates } =
+          trackerRef.current.ingestCloudDetections(
+            payload.objects,
+            frame.frameWidth,
+            frame.frameHeight,
+          );
+
+        setDetections(fused);
+        detectionsRef.current = fused;
+
+        if (alertCandidates.length > 0) {
+          const top = alertCandidates[0];
+          spatialAudioRef.current.playDirectionalCue(top.direction, top.severity);
+          speak(top.message, top.priority, top.source);
+        } else if (announceSummary) {
+          if (fused.length === 0) {
+            speak('No distinct obstacles or objects detected clearly.', 6, 'detection', true);
+          } else {
+            const topThree = fused
+              .slice(0, 3)
+              .map(
+                (d) =>
+                  `${d.dominantColor ? `${d.dominantColor} ` : ''}${d.objectName} ${d.direction === 'ahead' ? 'ahead' : `on your ${d.direction}`}`,
+              )
+              .join(', ');
+            speak(`Precision scan detected: ${topThree}.`, 6, 'detection', true);
+          }
+        }
+      } catch (err) {
+        if (announceSummary) {
+          const msg =
+            err instanceof Error ? err.message : 'Unable to complete precision scan.';
+          setAiError(msg);
+        }
+      } finally {
+        precisionInFlightRef.current = false;
+        setIsPrecisionScanning(false);
+      }
+    },
+    [captureCurrentFrame, speak],
+  );
 
   // Stop webcam cleanly and release hardware tracks
   const stopCamera = useCallback(() => {
@@ -384,7 +495,6 @@ export default function App() {
     void fetch('/api/stop', { method: 'POST' }).catch(() => {});
   }, []);
 
-  // Start webcam & load COCO-SSD detector
   const startCamera = useCallback(async () => {
     setCameraError(null);
     setAiError(null);
@@ -419,7 +529,7 @@ export default function App() {
       setIsModelLoading(true);
       void fetch('/api/start', { method: 'POST' }).catch(() => {});
       speak(
-        'Smart Assist started. Loading real-time object detection.',
+        'Smart Assist started. Loading object detection.',
         4,
         'command',
         true,
@@ -448,7 +558,6 @@ export default function App() {
     }
   }, [speak, startCamera, stopCamera]);
 
-  // Cleanup camera on unmount
   useEffect(() => {
     return () => {
       if (streamRef.current) {
@@ -463,7 +572,7 @@ export default function App() {
     async (
       focusMode: 'general' | 'person' | 'object' | 'front' | 'left' | 'right' = 'general',
     ) => {
-      const frame = captureCurrentFrameBase64();
+      const frame = captureCurrentFrame();
       if (!frame) {
         speak(
           'Camera is not active. Start Smart Assist or upload a photo first.',
@@ -505,16 +614,14 @@ export default function App() {
 
         setSceneResult(payload);
 
-        // Speak urgent hazard first if present
         if (payload.priorityAlert) {
+          spatialAudioRef.current.playDirectionalCue('ahead', 'critical');
           speak(payload.priorityAlert, 1, 'hazard', true);
         }
 
-        // Speak concise scene summary
         const spokenPriority: AlertPriority = focusMode === 'person' ? 5 : 6;
         speak(payload.sceneSummary, spokenPriority, 'scene', true);
 
-        // Speak optional facial expression only if enabled and clearly reported
         if (settingsRef.current.enableFacialExpression && payload.people.length > 0) {
           const expr = payload.people.find((p) => p.apparentExpression)?.apparentExpression;
           if (expr && expr.toLowerCase() !== 'unclear') {
@@ -530,12 +637,12 @@ export default function App() {
         setIsDescribing(false);
       }
     },
-    [captureCurrentFrameBase64, speak],
+    [captureCurrentFrame, speak],
   );
 
   // --- Module 8: Focused Signboard & Bus Route OCR ---
   const readSignboard = useCallback(async () => {
-    const frame = captureCurrentFrameBase64();
+    const frame = captureCurrentFrame();
     if (!frame) {
       speak(
         'Camera is not active. Start Smart Assist or upload a photo first.',
@@ -571,9 +678,9 @@ export default function App() {
     } finally {
       setIsReadingText(false);
     }
-  }, [captureCurrentFrameBase64, speak]);
+  }, [captureCurrentFrame, speak]);
 
-  // --- Real-Time COCO-SSD Detection + Tracking + Color + Proximity Loop ---
+  // --- Real-Time Edge Detection Loop (MobileNetV2 + NMS + Tracker + Spatial Audio) ---
   useEffect(() => {
     if (!isRunning) return;
 
@@ -593,7 +700,6 @@ export default function App() {
           );
           if (stopped) return;
 
-          // Draw frame to offscreen canvas for real pixel colour recognition
           sampleCanvas.width = video.videoWidth;
           sampleCanvas.height = video.videoHeight;
           const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
@@ -610,13 +716,15 @@ export default function App() {
 
           setDetections(tracked);
 
-          // Announce highest-priority alert candidate (avoid speech flood)
           if (alertCandidates.length > 0) {
             const topAlert = alertCandidates[0];
+            spatialAudioRef.current.playDirectionalCue(
+              topAlert.direction,
+              topAlert.severity,
+            );
             speak(topAlert.message, topAlert.priority, topAlert.source);
           }
 
-          // Batch-persist new or hazardous detections to PostgreSQL every ~8 seconds when signed in
           const now = Date.now();
           if (
             userRef.current &&
@@ -661,7 +769,30 @@ export default function App() {
     };
   }, [isRunning, speak]);
 
-  // --- Optional Periodic Selective Scene Understanding ---
+  // --- Hybrid Edge + Cloud Precision Loop (periodic Gemini 2D box fusion when online) ---
+  useEffect(() => {
+    if (!isRunning || settings.processingMode !== 'hybrid' || !isOnline) return;
+
+    // Trigger an initial Cloud precision scan shortly after webcam starts, then every 4.2s
+    const initialTimer = window.setTimeout(() => {
+      if (isRunningRef.current) {
+        void runCloudPrecisionScan(false);
+      }
+    }, 1400);
+
+    const intervalId = window.setInterval(() => {
+      if (isRunningRef.current && settingsRef.current.processingMode === 'hybrid' && isOnlineRef.current) {
+        void runCloudPrecisionScan(false);
+      }
+    }, 4200);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [isOnline, isRunning, runCloudPrecisionScan, settings.processingMode]);
+
+  // --- Optional Periodic Selective Scene Narration ---
   useEffect(() => {
     if (!isRunning || !settings.enableAutoScene) return;
     const intervalMs = Math.max(15000, settings.autoSceneIntervalSec * 1000);
@@ -671,9 +802,15 @@ export default function App() {
       }
     }, intervalMs);
     return () => window.clearInterval(id);
-  }, [describeScene, isDescribing, isRunning, settings.autoSceneIntervalSec, settings.enableAutoScene]);
+  }, [
+    describeScene,
+    isDescribing,
+    isRunning,
+    settings.autoSceneIntervalSec,
+    settings.enableAutoScene,
+  ]);
 
-  // --- Uploaded Static Photo Analysis Fallback (runs real COCO-SSD + Colour + Gemini) ---
+  // --- Uploaded Static Photo Analysis (runs Edge COCO-SSD + Cloud 2D Precision Fusion + Scene Description) ---
   const handleUploadImage = useCallback(
     async (file: File) => {
       stopCamera();
@@ -694,9 +831,16 @@ export default function App() {
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
           const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-          uploadedFileDataRef.current = dataUrl.split(',')[1] ?? null;
+          const base64 = dataUrl.split(',')[1] ?? '';
+          uploadedFileDataRef.current = base64
+            ? {
+                base64,
+                naturalWidth: img.naturalWidth,
+                naturalHeight: img.naturalHeight,
+              }
+            : null;
 
-          // Run real COCO-SSD + colour + proximity on uploaded image
+          // 1. Run Edge MobileNetV2 COCO-SSD
           setIsModelLoading(true);
           const raw = await detectObjectsInFrame(
             canvas,
@@ -705,7 +849,6 @@ export default function App() {
           setIsModelLoading(false);
 
           trackerRef.current.reset();
-          // Scale boxes back to natural dimensions so canvas overlay aligns cleanly
           const invScale = 1 / scale;
           const fullCanvas = document.createElement('canvas');
           fullCanvas.width = img.naturalWidth;
@@ -732,8 +875,15 @@ export default function App() {
           setDetections(tracked);
           detectionsRef.current = tracked;
 
-          // Also run detailed Gemini scene description automatically on the uploaded photo
-          await describeScene('general');
+          // 2. Immediately fuse Cloud 2D Precision boxes + detailed Scene Understanding in parallel when online
+          if (isOnlineRef.current) {
+            await Promise.all([
+              settingsRef.current.processingMode === 'hybrid'
+                ? runCloudPrecisionScan(false)
+                : Promise.resolve(),
+              describeScene('general'),
+            ]);
+          }
         } catch (err) {
           setIsModelLoading(false);
           setAiError(
@@ -743,7 +893,7 @@ export default function App() {
       };
       img.src = objectUrl;
     },
-    [describeScene, stopCamera],
+    [describeScene, runCloudPrecisionScan, stopCamera],
   );
 
   // --- Module 10: Voice Command Execution ---
@@ -905,7 +1055,6 @@ export default function App() {
     [describeScene, homeAddress, readSignboard, speak, startCamera, stopCamera],
   );
 
-  // Initialize Web Speech Recognition controller
   const executeVoiceCommandRef = useRef(executeVoiceCommand);
   useEffect(() => {
     executeVoiceCommandRef.current = executeVoiceCommand;
@@ -936,7 +1085,7 @@ export default function App() {
           const res = await authFetch('/api/navigation/start', {
             method: 'POST',
             body: JSON.stringify({
-              sourceLocation: `${route.origin.lat.toFixed(5)}, ${route.origin.lng.toFixed(5)}`,
+              sourceLocation: route.originLabel,
               destination: route.destinationName,
               distanceSummary: `${route.totalDistanceText} (${route.totalDurationText})`,
             }),
@@ -979,7 +1128,7 @@ export default function App() {
     speak('Navigation stopped.', 4, 'navigation', true);
   }, [activeRoute, speak]);
 
-  // --- Global Keyboard Shortcuts (skip when typing inside inputs) ---
+  // --- Global Keyboard Shortcuts ---
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -998,6 +1147,9 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         handleStartStop();
+      } else if (key === 'p') {
+        e.preventDefault();
+        void runCloudPrecisionScan(true);
       } else if (key === 'd') {
         e.preventDefault();
         void describeScene('general');
@@ -1020,7 +1172,14 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [describeScene, handleStartStop, handleToggleVoiceCommand, readSignboard, speak]);
+  }, [
+    describeScene,
+    handleStartStop,
+    handleToggleVoiceCommand,
+    readSignboard,
+    runCloudPrecisionScan,
+    speak,
+  ]);
 
   const handleClearHistory = useCallback(async () => {
     if (!userRef.current) return;
@@ -1064,7 +1223,6 @@ export default function App() {
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
         <div className="mx-auto max-w-[1440px] px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActiveView('vision')}
@@ -1073,7 +1231,6 @@ export default function App() {
             Smart Assist
           </button>
 
-          {/* Zone 2: 4 Concise Single-Line Navigation Links */}
           <nav
             aria-label="Main workspace sections"
             className="flex items-center gap-6 text-sm font-medium overflow-x-auto"
@@ -1107,7 +1264,6 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
           <div className="flex items-center shrink-0">
             {user ? (
               <button
@@ -1165,7 +1321,7 @@ export default function App() {
           </div>
         )}
 
-        {/* LIVE VISION WORKSPACE (kept mounted with hidden class on other tabs so webcam & detection continue running during navigation!) */}
+        {/* LIVE VISION WORKSPACE (kept mounted while navigating so camera AI keeps analyzing) */}
         <div className={activeView === 'vision' ? 'block' : 'hidden'}>
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Left 7 Cols: Webcam Feed + Scene Understanding + OCR */}
@@ -1174,10 +1330,13 @@ export default function App() {
                 videoRef={videoRef}
                 isRunning={isRunning}
                 isModelLoading={isModelLoading}
+                isPrecisionScanning={isPrecisionScanning}
                 isDescribing={isDescribing}
                 isReadingText={isReadingText}
                 isListening={isListening}
                 voiceEnabled={settings.voiceEnabled}
+                isOnline={isOnline}
+                processingMode={settings.processingMode}
                 cameraError={cameraError}
                 detections={detections}
                 uploadedImageUrl={uploadedImageUrl}
@@ -1193,6 +1352,7 @@ export default function App() {
                     speak('No previous announcement to repeat yet.', 4, 'command', true);
                   }
                 }}
+                onPrecisionScan={() => void runCloudPrecisionScan(true)}
                 onDescribeScene={() => void describeScene('general')}
                 onReadSignboard={() => void readSignboard()}
                 onToggleVoiceCommand={handleToggleVoiceCommand}
@@ -1241,7 +1401,7 @@ export default function App() {
 
                 {!sceneResult && !ocrResult ? (
                   <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Select <strong className="text-slate-900 dark:text-slate-100">Describe Scene</strong> (key <kbd className="font-mono-tabular">D</kbd>) for a complete spoken description of objects, people, clothing colours, hazards, and pathway clearance, or <strong className="text-slate-900 dark:text-slate-100">Read Signboard</strong> (key <kbd className="font-mono-tabular">T</kbd>) to read visible signs and bus numbers.
+                    Select <strong className="text-slate-900 dark:text-slate-100">Precision Scan</strong> (key <kbd className="font-mono-tabular">P</kbd>) to refine object bounding boxes, <strong className="text-slate-900 dark:text-slate-100">Describe Scene</strong> (key <kbd className="font-mono-tabular">D</kbd>) for full spoken surroundings analysis, or <strong className="text-slate-900 dark:text-slate-100">Read Signboard</strong> (key <kbd className="font-mono-tabular">T</kbd>) to read visible signs and bus numbers.
                   </p>
                 ) : (
                   <div className="space-y-4">
@@ -1301,7 +1461,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* OCR Output */}
                     {(ocrResult || (sceneResult && sceneResult.readableText.length > 0)) && (
                       <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
@@ -1335,9 +1494,8 @@ export default function App() {
               </section>
             </div>
 
-            {/* Right 5 Cols: Live Detections Table + Voice Command Bar + Recent Voice Alerts */}
+            {/* Right 5 Cols: Voice Command Bar + Live Detections Table + Recent Voice Alerts */}
             <div className="lg:col-span-5 space-y-6">
-              {/* Voice / Text Command Bar */}
               <section
                 aria-label="Voice and text command input"
                 className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2.5"
@@ -1404,7 +1562,7 @@ export default function App() {
                   <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                     {isRunning
                       ? 'Scanning live camera feed. Detected objects with direction, colour, and proximity will appear here.'
-                      : 'Start Smart Assist or analyze a photo to see real-time object tracking.'}
+                      : 'Start Smart Assist or analyze a photo to see Hybrid Edge + Cloud object tracking.'}
                   </div>
                 ) : (
                   <div className="overflow-x-auto max-h-[260px] overflow-y-auto">
@@ -1434,11 +1592,14 @@ export default function App() {
                                 {det.dominantColor ? `${det.dominantColor} ` : ''}
                                 {det.objectName}
                               </div>
-                              {det.isApproaching && (
-                                <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                                  Approaching
-                                </div>
-                              )}
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {det.source === 'fused'
+                                  ? 'Edge + Cloud'
+                                  : det.source === 'cloud'
+                                    ? 'Cloud Precision'
+                                    : 'Edge Local'}
+                                {det.isApproaching ? ' · Approaching' : ''}
+                              </div>
                             </td>
                             <td className="py-2.5 px-2 capitalize text-slate-700 dark:text-slate-300">
                               {det.direction}
@@ -1511,8 +1672,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* NAVIGATION TAB */}
-        {activeView === 'navigation' && (
+        {/* NAVIGATION TAB (kept mounted with CSS hidden so active map, GPS, and polylines persist across tab switches) */}
+        <div className={activeView === 'navigation' ? 'block' : 'hidden'}>
           <NavigationPanel
             pendingRequest={pendingNavRequest}
             homeAddress={homeAddress}
@@ -1526,7 +1687,7 @@ export default function App() {
               )
             }
           />
-        )}
+        </div>
 
         {/* HISTORY TAB */}
         {activeView === 'history' && (

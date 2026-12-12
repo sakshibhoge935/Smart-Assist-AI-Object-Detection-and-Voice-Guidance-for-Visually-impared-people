@@ -1,5 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
+  CloudDetectedObject,
+  CloudDetectionResponse,
   OcrResult,
   SceneAnalysisResult,
   VoiceCommandResult,
@@ -34,6 +36,169 @@ export interface SceneDescribeInput {
   includeFacialExpression: boolean;
   focusMode?: 'general' | 'person' | 'object' | 'front' | 'left' | 'right';
   detectedObjectsSummary?: string;
+}
+
+/**
+ * High-accuracy Cloud 2D Object Detection using Gemini Vision normalized bounding boxes.
+ * Detects objects that lightweight on-device COCO models miss (doors, staircases, steps,
+ * desks, signboards, glasses, narrow passages, potholes, bags, bottles, people, vehicles)
+ * with tight, non-overlapping [ymin, xmin, ymax, xmax] (0-1000) coordinates.
+ */
+export async function detectObjectsWithGemini(
+  imageBase64: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
+): Promise<CloudDetectionResponse> {
+  const ai = getAiClient();
+
+  const systemInstruction = `You are a precision 2D object and obstacle detector for Smart Assist, an assistive vision system for visually impaired people.
+Locate the most important, clearly visible physical objects and obstacles in the image with tight, accurate 2D bounding boxes.
+
+Strict accuracy rules:
+1. Return box_2d as [ymin, xmin, ymax, xmax] scaled from 0 to 1000 (integers). Ensure ymin < ymax and xmin < xmax, tightly hugging each distinct object.
+2. Detect up to 10 of the most salient, actionable objects (prioritize people, vehicles, bicycles, motorcycles, chairs, tables/desks, doors, staircases/steps, signboards, laptops, mobile phones, bottles, bags, animals, traffic lights, and floor obstacles).
+3. Do NOT output duplicate or heavily overlapping boxes for the same physical object, and do NOT box empty walls/ceilings/sky/floors unless there is a specific hazard (like stairs, steps, or a pothole).
+4. Use clean, concise singular object names (e.g., "person", "chair", "door", "staircase", "laptop", "mobile phone", "bottle", "backpack", "car", "signboard", "table").
+5. Only set dominantColor to one of: red, orange, yellow, green, blue, brown, black, white, grey — or null if lighting/mixed patterns make the colour unclear.
+6. Set approxMeters to an approximate number (e.g., 1.5, 2.5) ONLY if visual cues reasonably support a rough estimate; otherwise set approxMeters to null. Never invent false precision.
+7. Set hazardLevel to "critical" only for immediate very-near path obstacles or approaching hazards; "warning" for nearby vehicles/stairs/steps; "caution" for near obstacles ahead; "normal" otherwise.`;
+
+  const response = await ai.models.generateContent({
+    model: MODEL_NAME,
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType,
+            data: imageBase64,
+          },
+        },
+        {
+          text: 'Detect all clearly visible salient objects and obstacles with tight [ymin, xmin, ymax, xmax] (0-1000) bounding boxes.',
+        },
+      ],
+    },
+    config: {
+      systemInstruction,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          pathwayStatus: {
+            type: Type.STRING,
+            enum: ['clear', 'partially_obstructed', 'obstructed', 'unclear'],
+          },
+          objects: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                objectName: { type: Type.STRING },
+                confidence: { type: Type.NUMBER },
+                box_2d: {
+                  type: Type.ARRAY,
+                  items: { type: Type.INTEGER },
+                  description: '[ymin, xmin, ymax, xmax] normalized 0 to 1000',
+                },
+                dominantColor: { type: Type.STRING, nullable: true },
+                proximity: {
+                  type: Type.STRING,
+                  enum: ['Very near', 'Near', 'Medium distance', 'Far'],
+                },
+                approxMeters: { type: Type.NUMBER, nullable: true },
+                hazardLevel: {
+                  type: Type.STRING,
+                  enum: ['critical', 'warning', 'caution', 'normal'],
+                },
+              },
+              required: [
+                'objectName',
+                'confidence',
+                'box_2d',
+                'proximity',
+                'hazardLevel',
+              ],
+            },
+          },
+        },
+        required: ['pathwayStatus', 'objects'],
+      },
+    },
+  });
+
+  const rawText = (response.text ?? '{}').trim();
+  const parsed = JSON.parse(rawText) as {
+    pathwayStatus?: 'clear' | 'partially_obstructed' | 'obstructed' | 'unclear';
+    objects?: Array<{
+      objectName?: string;
+      confidence?: number;
+      box_2d?: number[];
+      dominantColor?: string | null;
+      proximity?: 'Very near' | 'Near' | 'Medium distance' | 'Far';
+      approxMeters?: number | null;
+      hazardLevel?: 'critical' | 'warning' | 'caution' | 'normal';
+    }>;
+  };
+
+  const validColors = new Set([
+    'red',
+    'orange',
+    'yellow',
+    'green',
+    'blue',
+    'brown',
+    'black',
+    'white',
+    'grey',
+    'gray',
+  ]);
+
+  const objects: CloudDetectedObject[] = (Array.isArray(parsed.objects) ? parsed.objects : [])
+    .filter((item) => Array.isArray(item.box_2d) && item.box_2d.length === 4)
+    .map((item) => {
+      const rawBox = item.box_2d!;
+      const ymin = Math.max(0, Math.min(995, Math.round(rawBox[0] ?? 0)));
+      const xmin = Math.max(0, Math.min(995, Math.round(rawBox[1] ?? 0)));
+      const ymax = Math.max(ymin + 5, Math.min(1000, Math.round(rawBox[2] ?? 1000)));
+      const xmax = Math.max(xmin + 5, Math.min(1000, Math.round(rawBox[3] ?? 1000)));
+
+      const colorRaw = item.dominantColor?.toLowerCase().trim() ?? null;
+      const normalizedColor =
+        colorRaw && validColors.has(colorRaw)
+          ? colorRaw === 'gray'
+            ? 'grey'
+            : colorRaw
+          : null;
+
+      return {
+        objectName: (item.objectName ?? 'object').trim().toLowerCase().slice(0, 40),
+        confidence: Math.max(0.5, Math.min(0.99, Number(item.confidence) || 0.85)),
+        box2d: [ymin, xmin, ymax, xmax] as [number, number, number, number],
+        dominantColor: normalizedColor,
+        proximity: item.proximity ?? 'Medium distance',
+        approxMeters:
+          typeof item.approxMeters === 'number' &&
+          item.approxMeters >= 0.3 &&
+          item.approxMeters <= 25
+            ? Math.round(item.approxMeters * 2) / 2
+            : null,
+        hazardLevel: item.hazardLevel ?? 'normal',
+      };
+    })
+    // Drop degenerate tiny or full-canvas boxes
+    .filter((o) => {
+      const h = o.box2d[2] - o.box2d[0];
+      const w = o.box2d[3] - o.box2d[1];
+      const areaFrac = (h * w) / 1_000_000;
+      return h >= 25 && w >= 25 && areaFrac >= 0.004 && areaFrac <= 0.94;
+    })
+    .slice(0, 10);
+
+  return {
+    objects,
+    pathwayStatus: parsed.pathwayStatus ?? 'unclear',
+    timestamp: new Date().toISOString(),
+  };
 }
 
 export async function analyzeSceneFrame(

@@ -14,11 +14,32 @@ export type AlertSource =
   | 'navigation'
   | 'command';
 
+export type ProcessingMode = 'hybrid' | 'edge_only';
+
+export type DetectionSource = 'edge' | 'cloud' | 'fused';
+
+export interface CloudDetectedObject {
+  objectName: string;
+  confidence: number;
+  box2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] normalized 0-1000
+  dominantColor: string | null;
+  proximity: ProximityBand;
+  approxMeters: number | null;
+  hazardLevel: HazardSeverity;
+  note?: string;
+}
+
+export interface CloudDetectionResponse {
+  objects: CloudDetectedObject[];
+  pathwayStatus: 'clear' | 'partially_obstructed' | 'obstructed' | 'unclear';
+  timestamp: string;
+}
+
 export interface TrackedDetection {
   trackId: number;
   objectName: string;
   confidence: number;
-  bbox: [number, number, number, number]; // [x, y, width, height] in video pixels
+  bbox: [number, number, number, number]; // [x, y, width, height] in source frame pixels
   direction: DirectionZone;
   proximity: ProximityBand;
   approxMeters: number | null;
@@ -28,6 +49,7 @@ export interface TrackedDetection {
   isApproaching: boolean;
   areaGrowthRate: number;
   hazardLevel: HazardSeverity;
+  source: DetectionSource;
   firstSeenAt: number;
   lastSeenAt: number;
   framesSeen: number;
@@ -116,6 +138,8 @@ export interface SmartAssistSettings {
   confidenceThreshold: number;
   detectionIntervalMs: number;
   autoSceneIntervalSec: number;
+  processingMode: ProcessingMode;
+  enableSpatialAudio: boolean;
   enableFacialExpression: boolean;
   enableAutoScene: boolean;
   saveHistoryToDb: boolean;
@@ -162,10 +186,12 @@ export interface WalkingStep {
   distanceText: string;
   distanceMeters: number;
   maneuver?: string;
+  endLocation?: { lat: number; lng: number };
 }
 
 export interface ActiveNavigationRoute {
   navigationId?: number;
+  originLabel: string;
   destinationName: string;
   destinationAddress: string;
   origin: { lat: number; lng: number };

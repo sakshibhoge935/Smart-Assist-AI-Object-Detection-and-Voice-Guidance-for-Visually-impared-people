@@ -27,6 +27,7 @@ const VOICE_COMMAND_EXAMPLES = [
 
 const KEYBOARD_SHORTCUTS = [
   ['Space', 'Start / Stop Smart Assist'],
+  ['P', 'Run Cloud Precision Object Scan'],
   ['D', 'Describe full surroundings'],
   ['T', 'Read visible signboard or text (OCR)'],
   ['V', 'Listen for a spoken voice command'],
@@ -76,7 +77,7 @@ export function SettingsPanel({
                 Voice &amp; Accessibility Preferences
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                Tune spoken output speed, contrast theme, and saved navigation shortcuts.
+                Tune spoken output speed, 3D spatial audio cues, contrast theme, and saved Home address.
               </p>
             </div>
             <button
@@ -152,6 +153,25 @@ export function SettingsPanel({
             </div>
           </div>
 
+          <label className="flex items-start justify-between gap-4 pt-2 border-t border-slate-200 dark:border-slate-800 cursor-pointer">
+            <div>
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                3D Binaural Spatial Audio Cues
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Pans directional obstacle warning tones left, center, or right for earphones and bone-conduction headsets.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.enableSpatialAudio}
+              onChange={(e) =>
+                onChange({ ...settings, enableSpatialAudio: e.target.checked })
+              }
+              className="mt-1 h-5 w-5 accent-blue-600 rounded cursor-pointer"
+            />
+          </label>
+
           {/* Home Address Form */}
           <form
             onSubmit={handleHomeSubmit}
@@ -187,11 +207,47 @@ export function SettingsPanel({
           </form>
         </section>
 
-        {/* AI Processing & Privacy Settings */}
+        {/* AI Processing & Dynamic Router Settings */}
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5">
           <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
-            Vision Performance &amp; Privacy Controls
+            Dynamic AI Router &amp; Privacy Controls
           </h2>
+
+          <div className="space-y-2">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              Detection Processing Mode
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, processingMode: 'hybrid' })}
+                className={`rounded-lg border p-3 text-left transition-colors cursor-pointer ${
+                  settings.processingMode === 'hybrid'
+                    ? 'border-blue-600 bg-blue-500/10 text-slate-900 dark:text-white'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <p className="text-sm font-semibold">Hybrid Edge + Cloud</p>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  Fast local MobileNetV2 tracking fused with high-accuracy Cloud 2D bounding boxes (doors, stairs, signs, obstacles). Auto-falls back offline.
+                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, processingMode: 'edge_only' })}
+                className={`rounded-lg border p-3 text-left transition-colors cursor-pointer ${
+                  settings.processingMode === 'edge_only'
+                    ? 'border-blue-600 bg-blue-500/10 text-slate-900 dark:text-white'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <p className="text-sm font-semibold">Edge Local Only</p>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                  Privacy-first on-device detection only. Works completely offline with zero periodic cloud frames.
+                </p>
+              </button>
+            </div>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             <div>
@@ -229,7 +285,7 @@ export function SettingsPanel({
                   htmlFor="interval-range"
                   className="font-medium text-slate-800 dark:text-slate-200"
                 >
-                  Frame Processing Interval
+                  Edge Frame Interval
                 </label>
                 <span className="font-mono-tabular text-xs text-slate-600 dark:text-slate-400">
                   {settings.detectionIntervalMs} ms
@@ -260,7 +316,7 @@ export function SettingsPanel({
                   Automatic Periodic Scene Understanding
                 </p>
                 <p className="text-xs text-slate-600 dark:text-slate-400">
-                  Selectively runs detailed multimodal analysis every {settings.autoSceneIntervalSec}s while Smart Assist is running.
+                  Selectively runs detailed multimodal narration every {settings.autoSceneIntervalSec}s while Smart Assist is running.
                 </p>
               </div>
               <input
